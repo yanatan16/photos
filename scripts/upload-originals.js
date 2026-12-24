@@ -1,9 +1,9 @@
 import { createReadStream, statSync } from 'fs';
 import { basename } from 'path';
-import { createS3Client, getBucketName } from './r2client.js';
+import { createS3Client, getBucketName } from './s3client.js';
 import { mapWithConcurrency, parseConcurrencyFlag } from './concurrency.js';
 import { createProgressDisplay } from './progress.js';
-import { uploadToR2, contentTypeFor } from './upload.js';
+import { uploadToS3, contentTypeFor } from './upload.js';
 import { createPendingQueue } from './pendingOriginals.js';
 
 // ── constants ─────────────────────────────────────────────────────────────────
@@ -73,7 +73,7 @@ const run = async () => {
       display.startTask(item.id);
 
       try {
-        await uploadToR2(client, bucketName, {
+        await uploadToS3(client, bucketName, {
           key: item.key,
           contentType: contentTypeFor(item.localPath),
           createBody: () => createReadStream(item.localPath),

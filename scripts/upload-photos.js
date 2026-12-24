@@ -1,13 +1,14 @@
 import { readFile } from 'fs/promises';
 import { basename, resolve } from 'path';
-import { createS3Client, getBucketName } from './r2client.js';
+import { createS3Client, getBucketName } from './s3client.js';
 import { mapWithConcurrency, parseConcurrencyFlag } from './concurrency.js';
 import { createProgressDisplay } from './progress.js';
 import { makeThumbnail, makeWebSized } from './derivatives.js';
-import { uploadToR2 } from './upload.js';
-import { thumbnailKey, webKey } from './keys.js';
+import { uploadToS3 } from './upload.js';
+import { thumbnailKey, webKey, assertAlbumSlug } from './keys.js';
+import { clearCdn } from './cdn.js';
 import { createPendingQueue } from './pendingOriginals.js';
-import { listAlbumKeys } from './r2list.js';
+import { listAlbumKeys } from './s3list.js';
 import { withRetry } from './retry.js';
 import { parseExif } from './exif.js';
 import { loadExifCache, saveExifCache } from './exifStore.js';
@@ -79,7 +80,7 @@ const uploadPhoto = async (client, bucketName, item, hooks) => {
   hooks.onNote('uploading');
 
   const track = createByteTracker(hooks.onProgress);
-  const send = (which, key, body) => uploadToR2(client, bucketName, {
+  const send = (which, key, body) => uploadToS3(client, bucketName, {
     key,
     contentType: 'image/jpeg',
     createBody: () => body,
@@ -105,7 +106,7 @@ const uploadPhoto = async (client, bucketName, item, hooks) => {
 
 // ── EXIF cache ────────────────────────────────────────────────────────────────
 
-// Only photos that actually landed in R2. One whose upload failed has nothing
+// Only photos that actually landed in S3. One whose upload failed has nothing
 // there to describe, and caching it would make process.js treat the retry as
 // already done.
 export const exifFromResults = (results) =>
@@ -128,7 +129,7 @@ const cacheExif = async (exifByKey) => {
     console.log(`EXIF cached for ${count} photo(s).`);
     return true;
   } catch (error) {
-    // The photos are already in R2, so this is not worth failing the upload
+    // The photos are already in S3, so this is not worth failing the upload
     // over — process.js exists to backfill exactly this.
     console.error(`\nEXIF cache not saved: ${error.message}`);
     console.error('The photos uploaded fine — run `npm run process` to backfill their EXIF.');
@@ -141,7 +142,7 @@ const cacheExif = async (exifByKey) => {
 
 // Publishing an incomplete album, or one whose EXIF never reached the cache,
 // puts a visibly wrong album on the site: without EXIF, fetch-photos.js dates
-// every photo from R2's LastModified, which mis-sorts the album and can hand it
+// every photo from S3's LastModified, which mis-sorts the album and can hand it
 // the wrong cover. Both are worth holding the deploy back for.
 export const deploySkipReason = ({ failureCount, exifSaved }) => {
   if (failureCount > 0) {
@@ -168,7 +169,7 @@ const deploy = async () => {
 
 // ── selection ─────────────────────────────────────────────────────────────────
 
-// Which candidates R2 does not already have (or has queued locally). `--force`
+// Which candidates S3 does not already have (or has queued locally). `--force`
 // skips the listing entirely rather than listing and ignoring the result —
 // the filter is the listing's only consumer.
 const selectPending = async (client, bucketName, folder, candidates, queuedKeys, force) => {
@@ -188,6 +189,8 @@ const selectPending = async (client, bucketName, folder, candidates, queuedKeys,
 
 const run = async () => {
   const { folder, paths, concurrency, force, deploy: shouldDeploy } = parseArgs(process.argv.slice(2));
+
+  assertAlbumSlug(folder);
 
   const { files: foundFiles, skipped } = partitionCandidates(expandPaths(paths));
   for (const note of skipped) console.warn(`Skipped: ${note}`);
@@ -216,7 +219,7 @@ const run = async () => {
   const bucketName = getBucketName();
 
   // Built up front — a local file read with no network cost — so selectPending
-  // can treat a queued original as accounted-for even though it hasn't hit R2.
+  // can treat a queued original as accounted-for even though it hasn't hit S3.
   const queue = createPendingQueue();
   const queuedKeys = new Set(queue.load().map(entry => entry.key));
 
@@ -258,7 +261,7 @@ const run = async () => {
           onProgress: (loaded) => display.updateTask(item.id, loaded),
         });
         // Queued only after both derivatives land. A photo whose images failed
-        // is one to re-run whole, not one to leave queued with nothing in R2.
+        // is one to re-run whole, not one to leave queued with nothing in S3.
         await queue.add({ localPath: resolve(item.filePath), key: item.key });
       } catch (error) {
         display.finishTask(item.id, { error });
@@ -270,6 +273,12 @@ const run = async () => {
     });
   } finally {
     display.stop();
+  }
+
+  // Without --force nothing is overwritten. Failed photos are included because
+  // one of their derivatives may have been replaced before the failure.
+  if (force) {
+    await clearCdn(items.flatMap(item => [thumbnailKey(item.key), webKey(item.key)]));
   }
 
   const failures = results.filter(result => result.error);

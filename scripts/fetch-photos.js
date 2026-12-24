@@ -6,7 +6,7 @@ import dotenv from 'dotenv';
 import { buildFavorites } from './favorites.js';
 import { photoLensFields } from './lensOverrides.js';
 import { thumbnailKey, webKey, logicalPhotoKeys } from './keys.js';
-import { listAllObjects } from './r2list.js';
+import { listAllObjects } from './s3list.js';
 import { byDateAscending, byDateDescending } from './dates.js';
 
 dotenv.config();

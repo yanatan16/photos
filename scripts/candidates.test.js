@@ -183,7 +183,7 @@ const THUMBNAIL = '2026-italy/.thumbnails/a.jpg';
 const WEB = '2026-italy/.web/a.jpg';
 const NONE = new Set();
 
-test('needsUpload is false when both derivatives are present and the original is in R2', () => {
+test('needsUpload is false when both derivatives are present and the original is in S3', () => {
   assert.equal(needsUpload(new Set([THUMBNAIL, WEB, KEY]), NONE, KEY), false);
 });
 
@@ -191,11 +191,11 @@ test('needsUpload is false when both derivatives are present and the original is
   assert.equal(needsUpload(new Set([THUMBNAIL, WEB]), new Set([KEY]), KEY), false);
 });
 
-// Regression test: an interrupted run can leave both derivatives in R2 with
-// the original in neither R2 nor the queue (killed between the web upload
+// Regression test: an interrupted run can leave both derivatives in S3 with
+// the original in neither S3 nor the queue (killed between the web upload
 // landing and the queue write). The old two-part rule (derivatives only)
 // called this "already uploaded" and orphaned the original forever.
-test('needsUpload is true when both derivatives are present but the original is in neither R2 nor the queue', () => {
+test('needsUpload is true when both derivatives are present but the original is in neither S3 nor the queue', () => {
   assert.equal(needsUpload(new Set([THUMBNAIL, WEB]), NONE, KEY), true);
 });
 

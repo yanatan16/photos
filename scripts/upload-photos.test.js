@@ -88,7 +88,7 @@ test('exifFromResults keys each uploaded photo to its metadata', () => {
   });
 });
 
-// A photo whose upload failed has nothing in R2 to describe. Caching its EXIF
+// A photo whose upload failed has nothing in S3 to describe. Caching its EXIF
 // would make process.js consider it done and never backfill the retry.
 test('exifFromResults drops photos that failed to upload', () => {
   const results = [uploaded('a/one.jpg', { iso: 'ISO 400' }), failed('a/two.jpg')];
@@ -119,7 +119,7 @@ test('deploySkipReason holds back a run with failed photos', () => {
   assert.match(reason, /Re-run the same command/);
 });
 
-// Without EXIF, fetch-photos.js dates every photo from R2's LastModified, so
+// Without EXIF, fetch-photos.js dates every photo from S3's LastModified, so
 // the album publishes mis-sorted and can take the wrong cover.
 test('deploySkipReason holds back a run whose EXIF never reached the cache', () => {
   const reason = deploySkipReason({ failureCount: 0, exifSaved: false });

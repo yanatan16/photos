@@ -1,6 +1,6 @@
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
-import { createS3Client, getBucketName } from './r2client.js';
-import { listAllObjects } from './r2list.js';
+import { createS3Client, getBucketName } from './s3client.js';
+import { listAllObjects } from './s3list.js';
 import { mapWithConcurrency, parseConcurrencyFlag } from './concurrency.js';
 import { createProgressDisplay } from './progress.js';
 import { withRetry } from './retry.js';
@@ -17,8 +17,8 @@ const IMAGE_CONCURRENCY = 4;
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-const downloadObject = async (client, bucketName, key) => {
-  const response = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }));
+const downloadObject = async (client, bucketName, key, range) => {
+  const response = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: key, Range: range }));
   const chunks = [];
   for await (const chunk of response.Body) chunks.push(chunk);
   return Buffer.concat(chunks);
@@ -29,15 +29,10 @@ const uploadObject = (client, bucketName, key, body) =>
 
 // ── EXIF extraction ───────────────────────────────────────────────────────────
 
-const fetchExifChunk = async (publicUrl, key) => {
-  const response = await fetch(`${publicUrl}/${key}`, {
-    headers: { Range: `bytes=0-${EXIF_FETCH_BYTES - 1}` },
-  });
-  if (!response.ok) throw new Error(`EXIF fetch failed with ${response.status} for ${key}`);
-  return Buffer.from(await response.arrayBuffer());
-};
+const fetchExifChunk = (client, bucketName, key) =>
+  downloadObject(client, bucketName, key, `bytes=0-${EXIF_FETCH_BYTES - 1}`);
 
-const processExif = async (photoKeys, publicUrl, force, concurrency, exifSourceKey) => {
+const processExif = async (client, bucketName, photoKeys, force, concurrency, exifSourceKey) => {
   console.log('\n── EXIF extraction ──────────────────────────────────────────');
   const cache = force ? {} : await loadExifCache();
   const toProcess = photoKeys.filter(key => cache[key] === undefined);
@@ -72,7 +67,7 @@ const processExif = async (photoKeys, publicUrl, force, concurrency, exifSourceK
       display.startTask(item.id);
 
       try {
-        const buffer = await withRetry(() => fetchExifChunk(publicUrl, exifSourceKey(item.id)), {
+        const buffer = await withRetry(() => fetchExifChunk(client, bucketName, exifSourceKey(item.id)), {
           onRetry: ({ attempt, attempts }) =>
             display.noteTask(item.id, `retry ${attempt}/${attempts - 1}`),
         });
@@ -199,9 +194,6 @@ const run = async () => {
   const force = args.includes('--force');
   const { concurrency } = parseConcurrencyFlag(args.filter(arg => arg !== '--force'));
 
-  const publicUrl = process.env.R2_PUBLIC_URL;
-  if (!publicUrl) throw new Error('Missing R2_PUBLIC_URL in environment variables');
-
   const client = createS3Client();
   const bucketName = getBucketName();
 
@@ -216,7 +208,7 @@ const run = async () => {
   const exifSourceKey = (key) => (presentKeys.has(key) ? key : webKey(key));
 
   await processExif(
-    photoKeys, publicUrl, force,
+    client, bucketName, photoKeys, force,
     concurrency ?? EXIF_CONCURRENCY, exifSourceKey,
   );
   await processImages(client, bucketName, photoKeys, objects, concurrency ?? IMAGE_CONCURRENCY);

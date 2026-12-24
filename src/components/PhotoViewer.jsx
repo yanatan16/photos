@@ -167,7 +167,7 @@ const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
   const photoIsCover = isCover(currentPhoto.url);
 
   const handleDelete = () => {
-    const ok = window.confirm(`Delete "${currentPhoto.filename}"? This permanently removes it from R2.`);
+    const ok = window.confirm(`Delete "${currentPhoto.filename}"? This permanently removes it from S3.`);
     if (!ok) return;
     if (isLast) onClose();
     deletePhoto(currentPhoto.url);

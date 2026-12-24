@@ -15,7 +15,7 @@ export const removePending = (entries, key) =>
 
 // A pending entry is "under" a key if it matches exactly (a single-file key)
 // or falls beneath it as an album prefix — used to flag entries left stale by
-// an R2 operation that changed or removed that key without touching the queue.
+// an S3 operation that changed or removed that key without touching the queue.
 export const pendingEntriesUnder = (entries, key) =>
   entries.filter(pending => pending.key === key || pending.key.startsWith(`${key}/`));
 
