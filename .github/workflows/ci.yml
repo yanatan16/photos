@@ -1,0 +1,41 @@
+name: CI
+
+# Also run by deploy.yml before it deploys anything. Needs no secrets and no AWS
+# access, so it passes on pull requests from forks.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Pinned: ubuntu-latest moved to Ubuntu 26 in October 2026; move deliberately.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            infra/package-lock.json
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build:site
+
+      - run: npm ci --prefix infra
+      - run: npm test --prefix infra
+
+      # Proves the app synthesizes. The values are made up: nothing here looks
+      # anything up in AWS. ALERT_EMAIL makes the account stack synthesize too.
+      - name: cdk synth
+        working-directory: infra
+        run: npx cdk synth --quiet
+        env:
+          AWS_ACCOUNT_ID: "111111111111"
+          CERTIFICATE_ARN: arn:aws:acm:us-east-1:111111111111:certificate/dummy
+          ALERT_EMAIL: ci@example.com

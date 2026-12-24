@@ -1,201 +1,161 @@
 # Photo Albums Website
 
-A static React-based photo album website that displays photos stored in Cloudflare R2, with automated builds via GitHub Actions.
+The photo site at `photos.joneisen.me`: a React app and the photos it shows,
+served from AWS.
 
 ## Features
 
-- 📸 Display photos organized in albums from Cloudflare R2
+- 📸 Photos organized in albums, with favorites and browsing by camera
 - 🎨 Clean, minimal dark-themed design
 - 📱 Fully responsive (mobile-first)
 - ⌨️ Keyboard navigation in photo viewer (arrow keys, escape)
-- 🚀 Automated builds and deployment to GitHub Pages
-- ⚡ Fast static site with Vite + React
+- 🚀 New photos go live without a deploy
 
 ## Architecture
 
-- **Frontend:** Vite + React + React Router
-- **Storage:** Cloudflare R2 (S3-compatible object storage)
-- **Build:** Node.js script fetches photo metadata from R2
-- **CI/CD:** GitHub Actions
-- **Deployment:** GitHub Pages
+- **Frontend:** Vite + React + React Router (hash routes)
+- **Storage:** two private S3 buckets, one for the built site and one for photos
+- **Delivery:** CloudFront, on `photos.joneisen.me`
+- **Album list:** built on the laptop and written to S3; the app fetches it when it opens
+- **Infrastructure:** CDK (TypeScript) in `infra/`
+- **CI/CD:** GitHub Actions, signing in to AWS through OIDC, for code changes only
 
-## Setup
+`CLAUDE.md` has the details, including the shape of the album list.
 
-### Prerequisites
+## Local development
 
-- Node.js 20+
-- Cloudflare R2 bucket with public access
-- GitHub repository
+Needs Node.js 22, the AWS CLI and access to the AWS account. `gh` is used to tell
+the blog about new albums.
 
-### Local Development
-
-1. Clone the repository:
-   ```bash
-   git clone <your-repo-url>
-   cd photos.joneisen.me
-   ```
-
-2. Install dependencies:
-   ```bash
-   npm install
-   ```
-
-3. Create `.env` file with your R2 credentials:
-   ```bash
-   cp .env.example .env
-   ```
-
-4. Edit `.env` with your R2 details:
-   ```
-   R2_ACCOUNT_ID=your_account_id
-   R2_ACCESS_KEY_ID=your_access_key_id
-   R2_SECRET_ACCESS_KEY=your_secret_access_key
-   R2_BUCKET_NAME=your_bucket_name
-   R2_PUBLIC_URL=https://your-bucket.public.r2.dev
-   ```
-
-5. Fetch photos from R2:
-   ```bash
-   npm run build:photos
-   ```
-
-6. Start the development server:
-   ```bash
-   npm run dev
-   ```
-
-### GitHub Actions Setup
-
-1. Add the following secrets to your GitHub repository (Settings > Secrets and variables > Actions):
-   - `R2_ACCOUNT_ID`
-   - `R2_ACCESS_KEY_ID`
-   - `R2_SECRET_ACCESS_KEY`
-   - `R2_BUCKET_NAME`
-   - `R2_PUBLIC_URL`
-
-2. Enable GitHub Pages in your repository settings:
-   - Go to Settings > Pages
-   - Source: GitHub Actions
-
-3. Push to `main` branch or manually trigger the workflow to deploy
-
-## Adding Photos
-
-### Organizing Photos in R2
-
-Photos should be organized in folders in your R2 bucket:
-
-```
-my-bucket/
-  ├── vacation-2024/
-  │   ├── photo1.jpg
-  │   ├── photo2.jpg
-  │   └── photo3.jpg
-  ├── family-photos/
-  │   ├── img1.jpg
-  │   └── img2.jpg
-  └── nature/
-      ├── landscape1.jpg
-      └── landscape2.jpg
-```
-
-- Each folder becomes an album
-- Folder names with dashes are converted to readable titles (e.g., `vacation-2024` → `Vacation 2024`)
-- The first photo in each folder is used as the album cover
-- Files in the root of the bucket are ignored
-
-### Uploading Photos
-
-You can upload photos to R2 using:
-
-1. **Cloudflare Dashboard:** Web interface for manual uploads
-2. **Rclone:** Command-line tool for bulk uploads
-3. **AWS CLI:** Using S3-compatible API
-4. **Wrangler:** Cloudflare's CLI tool
-
-Example with rclone:
 ```bash
-rclone copy ./my-photos/ r2:my-bucket/vacation-2024/
+npm install
+cp .env.example .env        # then fill it in
+aws sso login --profile personal
+npm run dev
 ```
 
-### Triggering a Rebuild
+**`npm run dev` works on the real bucket.** It shows the live album list, and the
+favorite, cover and delete buttons in the photo viewer change the live site.
 
-After uploading new photos:
+## Environment variables
 
-1. **Automatic:** Push any change to the `main` branch
-2. **Manual:** Go to Actions tab in GitHub > Build and Deploy > Run workflow
+`.env` is never committed.
 
-## Project Structure
+| Variable | What it is |
+|----------|------------|
+| `AWS_PROFILE` | `personal` |
+| `AWS_REGION` | `us-west-2` |
+| `AWS_ACCOUNT_ID` | The account that holds the site. Scripts and CDK refuse any other |
+| `PHOTOS_BUCKET` | The photos bucket (`PhotosBucketName` output) |
+| `PHOTOS_PUBLIC_URL` | Where photos are served from, used in the album list and by `npm run dev` |
+| `DISTRIBUTION_ID` | The CloudFront distribution (`DistributionId` output) |
+| `CERTIFICATE_ARN` | CDK only: the certificate in `us-east-1` |
+| `ALERT_EMAIL` | CDK only: who gets the budget alert |
 
+The `R2_*` variables are only for copying the old Cloudflare R2 bucket, and go
+when it is deleted.
+
+## Adding photos
+
+```bash
+npm run upload -- <album> <files or folders...>   # small sizes, then publishes
+npm run upload:originals                          # full size, on fast wifi
 ```
-photos.joneisen.me/
-├── .github/
-│   └── workflows/
-│       └── deploy.yml          # GitHub Actions workflow
-├── scripts/
-│   └── fetch-photos.js         # R2 metadata fetcher
-├── src/
-│   ├── components/
-│   │   ├── AlbumGrid.jsx       # Album grid view
-│   │   ├── AlbumGrid.css
-│   │   ├── PhotoGallery.jsx    # Photo gallery view
-│   │   ├── PhotoGallery.css
-│   │   ├── PhotoViewer.jsx     # Photo lightbox viewer
-│   │   └── PhotoViewer.css
-│   ├── data/
-│   │   └── photos.json         # Generated photo metadata
-│   ├── App.jsx                 # Main app with routing
-│   ├── main.jsx                # Entry point
-│   └── index.css               # Global styles
-├── index.html                  # HTML template
-├── vite.config.js              # Vite configuration
-├── package.json                # Dependencies and scripts
-└── README.md                   # This file
-```
+
+- Each top-level folder in the bucket is an album. `<album>` is that folder name
+- Dashes become spaces (`family-photos` → `Family Photos`), and a leading year is
+  split off (`2024-vacation` → `Vacation`)
+- `client`, `api`, `p`, `assets` and `data` are reserved and refused
+- The cover is the earliest photo, unless `npm run set-cover` chose another
+- Camera RAW files are skipped; HEIC has to be converted to JPEG first
+
+The site updates on the next page load. No deploy is involved.
 
 ## Scripts
 
-- `npm run dev` - Start development server
-- `npm run build:photos` - Fetch photo metadata from R2
-- `npm run build:site` - Build static site with Vite
-- `npm run build` - Run both build steps
-- `npm run preview` - Preview production build locally
+| Command | What it does |
+|---------|--------------|
+| `npm run upload -- <album> <paths...>` | Upload photos and publish. `--force` re-uploads, `--concurrency N` |
+| `npm run upload:originals` | Upload the queued full-size originals |
+| `npm run publish` | Rebuild the live album list. It does not deploy anything |
+| `npm run favorite -- <album> <file>` | Toggle a favorite |
+| `npm run set-cover -- <album> <file>` | Choose an album's cover |
+| `npm run set-lens -- <album> <file> "<lens>"` | Correct the lens (omit it to clear) |
+| `npm run s3 -- ls \| mv \| rm` | List, rename or delete in the photos bucket |
+| `npm run process` | Fill in missing small sizes and camera details |
+| `npm run copy-images -- <event>` | Copy RAW files from a camera card to `~/Photograph` |
+| `npm run build:photos` | Write the album list to `src/data/photos.json`, without publishing |
+| `npm run dev` | Local dev server (edits the real bucket) |
+| `npm test` | Unit tests. `npm test --prefix infra` for CDK |
+| `npm run build` | Build the site into `dist/` |
+| `npm run preview` | Preview the production build |
 
-## Environment Variables
+## Deploying
 
-### Required for Development and CI/CD
+Pushing to `main` (or running the Deploy workflow by hand) tests, deploys the
+`PhotosSite` stack, publishes the site and smoke tests it. Pull requests run the
+tests and `cdk synth`, with no AWS access.
 
-| Variable | Description | Example |
-|----------|-------------|---------|
-| `R2_ACCOUNT_ID` | Your Cloudflare account ID | `abc123def456` |
-| `R2_ACCESS_KEY_ID` | R2 API token access key | `your_access_key` |
-| `R2_SECRET_ACCESS_KEY` | R2 API token secret | `your_secret_key` |
-| `R2_BUCKET_NAME` | Name of your R2 bucket | `my-photos` |
-| `R2_PUBLIC_URL` | Public URL for your R2 bucket | `https://pub-xxx.r2.dev` |
+### By hand
 
-### Getting R2 Credentials
+Always pass `--profile personal` to CDK: the `default` profile is another account.
 
-1. Go to Cloudflare Dashboard > R2
-2. Select your bucket
-3. Create an API token with read permissions
-4. Note your account ID from the URL or dashboard
-5. Enable public access for your bucket and note the public URL
-
-## Customization
-
-### Changing the Base Path
-
-If deploying to a custom domain instead of GitHub Pages subdirectory, update `vite.config.js`:
-
-```javascript
-export default defineConfig({
-  base: '/', // For custom domain
-  // or
-  base: '/your-repo-name/', // For GitHub Pages
-})
+```bash
+cd infra
+npm install
+npx cdk diff PhotosSite --profile personal
+npx cdk deploy PhotosSite --profile personal
 ```
 
-### Styling
+Publishing the site itself:
+
+```bash
+npm run build
+AWS_PROFILE=personal AWS_ACCOUNT_ID=... SITE_BUCKET=... DISTRIBUTION_ID=... \
+  ./scripts/publish-site.sh
+node scripts/smoke-test.js https://<distribution domain>
+```
+
+### One-time setup
+
+1. `aws sso login --profile personal`
+2. In `infra/`: `npm install`, then
+   `npx cdk bootstrap aws://<account id>/us-west-2 --profile personal`
+3. Request a certificate for `photos.joneisen.me` in ACM in **us-east-1**, and
+   add its validation record in DNS. Wait until it is issued.
+4. Set `AWS_ACCOUNT_ID`, `CERTIFICATE_ARN` and `ALERT_EMAIL` in `.env`
+5. `npx cdk deploy PhotosAccount PhotosSite --profile personal`. `PhotosAccount`
+   holds the GitHub roles and a $10 monthly budget alert; CI never deploys it.
+6. Put the `PhotosSite` outputs into `.env` (`PHOTOS_BUCKET`, `DISTRIBUTION_ID`)
+   and GitHub
+7. In GitHub (Settings → Secrets and variables → Actions), add:
+
+   | Kind | Name | Value |
+   |------|------|-------|
+   | Secret | `AWS_ACCOUNT_ID` | The AWS account ID |
+   | Secret | `CERTIFICATE_ARN` | The certificate from step 3 |
+   | Variable | `SITE_BUCKET` | `SiteBucketName` output |
+   | Variable | `DISTRIBUTION_ID` | `DistributionId` output |
+   | Variable | `SITE_URL` | `https://` + the `DistributionDomain` output |
+
+   The first two are secrets because the repository's Actions logs are public.
+8. Add photos and `npm run publish`. The deploy's smoke test fails until the
+   site has an album.
+9. Point `photos.joneisen.me` at the distribution domain (DNS only, not proxied)
+
+## Project structure
+
+```
+├── .github/workflows/   # ci.yml (tests), deploy.yml
+├── infra/               # CDK app: PhotosAccount and PhotosSite
+├── scripts/             # upload, publish and maintenance commands, and their tests
+│   ├── publish-site.sh  # upload the built site
+│   └── smoke-test.js    # check a deployed site
+├── src/                 # the React app
+└── vite.config.js
+```
+
+## Styling
 
 All styles are in individual CSS files next to components. The design uses:
 - Dark theme (`#0a0a0a` background)
@@ -203,26 +163,6 @@ All styles are in individual CSS files next to components. The design uses:
 - CSS Grid for responsive layouts
 - Simple hover effects and transitions
 
-## Performance
-
-- Images are lazy-loaded
-- React Router for client-side navigation
-- Optimized Vite build
-- Static site generation for fast loading
-
-## Future Enhancements
-
-- Thumbnail generation (R2 Image Resizing)
-- EXIF data display
-- Search and filter
-- Download button
-- Photo captions from metadata
-- Multiple theme options
-
 ## License
 
 MIT
-
-## Support
-
-For issues or questions, please open an issue on GitHub.
