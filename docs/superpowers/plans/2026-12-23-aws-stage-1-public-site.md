@@ -27,7 +27,7 @@
 
 `.env`: `AWS_PROFILE=personal`, `AWS_REGION=us-west-2`, `AWS_ACCOUNT_ID`, `PHOTOS_BUCKET`, `PHOTOS_PUBLIC_URL`, `DISTRIBUTION_ID`, and for infra `CERTIFICATE_ARN`, `ALERT_EMAIL`. The `R2_*` values stay until R2 is deleted; only migration code reads them.
 
-GitHub repository variables: `AWS_ACCOUNT_ID`, `CERTIFICATE_ARN`, `SITE_BUCKET`, `DISTRIBUTION_ID`, `SITE_URL` (the `https://….cloudfront.net` address, so the smoke test does not depend on DNS).
+GitHub secrets, because logs are public and only secrets are masked: `AWS_ACCOUNT_ID`, `CERTIFICATE_ARN`. GitHub repository variables: `SITE_BUCKET`, `DISTRIBUTION_ID`, `SITE_URL` (the `https://….cloudfront.net` address, so the smoke test does not depend on DNS).
 
 ## Review Focus
 
@@ -289,21 +289,26 @@ test('diffLists names the album and photo that differ')
 
 ### Task 7: Stand up AWS and copy the photos (live site untouched)
 
-No code. Steps marked **Jon** need Jon; ask before each step that changes AWS, naming it.
+No code. Steps marked **Jon** need Jon; ask before each step that changes AWS, naming it. Every `aws` and `cdk` command uses `--profile personal`.
+
+**From step 5 until Task 8 step 2, never run an upload, edit, `process` or `s3 mv`/`rm` command, or click a dev button, from this branch.** It writes to S3 while R2 is still the live copy, and the final copy would overwrite or delete that work. Add photos only from a separate checkout of the old `main`, and not while `migrate:copy` is running: a photo replaced by one of the same size during a copy can be missed.
+
+- [ ] **Step 0:** Push the branch and open the pull request, so CI runs on GitHub well before the freeze. It deploys nothing.
 
 - [ ] **Step 1:** Request the certificate for `photos.joneisen.me` in `us-east-1` with DNS validation. **Jon** adds the validation CNAME in Cloudflare, DNS only. Wait for `ISSUED`.
-- [ ] **Step 2:** Bootstrap CDK in `us-west-2` with `--profile personal`. Fill in `.env` and deploy `PhotosAccount` and `PhotosSite` from the laptop. **Jon** confirms the budget email address.
-- [ ] **Step 3:** Set the GitHub repository variables from the outputs.
-- [ ] **Step 4:** Run `npm run migrate:copy`. It moves about 23 GB through the laptop, so use fast wifi; it can be stopped and re-run. This happens before the freeze, which keeps the freeze short.
-- [ ] **Step 5:** Run `npm run migrate:compare`. Expected: `Identical (26 albums, 903 photos)`, or current counts.
-- [ ] **Step 6:** With `PHOTOS_PUBLIC_URL` set to the CloudFront address, run `npm run publish`, `publish-site.sh` and the smoke test. **Jon** looks over the site there, on laptop and phone.
+- [ ] **Step 2:** Bootstrap CDK with the explicit `aws://<account>/us-west-2` target. Check the account has no GitHub OIDC provider yet. Fill in `.env` and deploy `PhotosAccount` and `PhotosSite` from the laptop. **Jon** confirms the budget email address.
+- [ ] **Step 3:** Set the two GitHub secrets and three variables (see README).
+- [ ] **Step 4:** Put the outputs in `.env`: `PHOTOS_BUCKET`, `DISTRIBUTION_ID`, and `PHOTOS_PUBLIC_URL` as the CloudFront address, not the old R2 one.
+- [ ] **Step 5:** Run `npm run migrate:copy`. It moves about 23 GB through the laptop, so use fast wifi; it can be stopped and re-run. This happens before the freeze, which keeps the freeze short.
+- [ ] **Step 6:** Run `npm run migrate:compare`. Expected: `Identical (26 albums, 903 photos)`, or current counts.
+- [ ] **Step 7:** Run `npm run publish`, `npm run build`, `publish-site.sh` (with `AWS_PROFILE`, `AWS_ACCOUNT_ID`, `SITE_BUCKET` and `DISTRIBUTION_ID` set) and the smoke test. Both the publish message and the smoke test must name the CloudFront address as the image host. **Jon** looks over the site there, on laptop and phone.
 
 ---
 
 ### Task 8: Cutover
 
-- [ ] **Step 1: Freeze.** **Jon** stops uploading and publishing. Re-run `migrate:copy -- --prune` and `migrate:compare`. Expected: identical.
-- [ ] **Step 2:** Set `PHOTOS_PUBLIC_URL=https://photos.joneisen.me`, then `npm run publish`.
+- [ ] **Step 1: Freeze.** **Jon** runs `upload:originals` from the old `main` checkout if any originals are waiting, then stops uploading and publishing. Re-run `migrate:copy -- --prune` and `migrate:compare`. Read the prune list before typing `yes`: it should hold only photos deleted from R2 since the first copy. Expected: identical.
+- [ ] **Step 2:** Set `PHOTOS_PUBLIC_URL=https://photos.joneisen.me`, then `npm run publish`. `migrate:copy` refuses to run from here on.
 - [ ] **Step 3:** Merge the pull request once **Jon** approves it. The new workflow replaces the Pages one, and the last Pages build stays live. Expected: deploy and smoke test green.
 - [ ] **Step 4: Switch the address.** **Jon**, in Cloudflare: remove the `photos.joneisen.me` custom domain from the R2 bucket, then add CNAME `photos` → the distribution domain, DNS only. Images may not load for a few minutes.
 - [ ] **Step 5: Verify** at `https://photos.joneisen.me`: smoke test passes, an old `.thumbnails` URL from the blog returns an image with a CloudFront `via` header, and Download saves the original.
