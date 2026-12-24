@@ -1,4 +1,5 @@
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { pathToFileURL } from 'url';
 import { createS3Client, getBucketName } from './s3client.js';
 import { listAllObjects } from './s3list.js';
 import { mapWithConcurrency, parseConcurrencyFlag } from './concurrency.js';
@@ -7,7 +8,8 @@ import { withRetry } from './retry.js';
 import { thumbnailKey, webKey, logicalPhotoKeys } from './keys.js';
 import { makeThumbnail, makeWebSized } from './derivatives.js';
 import { parseExif } from './exif.js';
-import { loadExifCache, saveExifCache } from './exifStore.js';
+import { EXIF_CACHE_KEY } from './exifStore.js';
+import { createJsonStore } from './jsonStore.js';
 import { publishAfterChange } from './publishList.js';
 
 // ── constants ─────────────────────────────────────────────────────────────────
@@ -33,31 +35,34 @@ const uploadObject = (client, bucketName, key, body) =>
 const fetchExifChunk = (client, bucketName, key) =>
   downloadObject(client, bucketName, key, `bytes=0-${EXIF_FETCH_BYTES - 1}`);
 
-const processExif = async (client, bucketName, photoKeys, force, concurrency, exifSourceKey) => {
+// Returns how many photos failed.
+const processExif = async ({ client, bucketName, photoKeys, force, concurrency, exifSourceKey, stream, retry }) => {
   console.log('\n── EXIF extraction ──────────────────────────────────────────');
-  const cache = force ? {} : await loadExifCache();
-  const toProcess = photoKeys.filter(key => cache[key] === undefined);
+  const store = createJsonStore(EXIF_CACHE_KEY, {}, { client, bucketName });
+  // Read even with --force, so that a photo that fails keeps the entry it had.
+  const cache = await store.load();
+  const toProcess = force ? photoKeys : photoKeys.filter(key => cache[key] === undefined);
 
   if (force) console.log(`--force: reprocessing all ${photoKeys.length} photos`);
   else console.log(`Cache: ${Object.keys(cache).length} entries, ${toProcess.length} to process`);
 
   if (toProcess.length === 0) {
     console.log('All photos cached, nothing to do.');
-    return;
+    return 0;
   }
 
-  // saveExifCache serializes the whole cache object, so two overlapping saves
-  // can land out of order and drop entries. Chain them so only one is ever in
-  // flight.
+  // A save serializes the whole cache object, so two overlapping saves can land
+  // out of order and drop entries. Chain them so only one is ever in flight.
   let pendingSave = Promise.resolve();
   const queueSave = () => {
-    pendingSave = pendingSave.then(() => withRetry(() => saveExifCache(cache)));
+    pendingSave = pendingSave.then(() => withRetry(() => store.save(cache), retry));
   };
 
   const items = toProcess.map(key => ({ id: key, name: key, totalBytes: null }));
   const display = createProgressDisplay({
     label: `Extracting EXIF from ${items.length} photo(s)`,
     items,
+    stream,
   });
 
   let done = 0;
@@ -69,6 +74,7 @@ const processExif = async (client, bucketName, photoKeys, force, concurrency, ex
 
       try {
         const buffer = await withRetry(() => fetchExifChunk(client, bucketName, exifSourceKey(item.id)), {
+          ...retry,
           onRetry: ({ attempt, attempts }) =>
             display.noteTask(item.id, `retry ${attempt}/${attempts - 1}`),
         });
@@ -86,7 +92,7 @@ const processExif = async (client, bucketName, photoKeys, force, concurrency, ex
   } finally {
     display.stop();
     await pendingSave;
-    await withRetry(() => saveExifCache(cache));
+    await withRetry(() => store.save(cache), retry);
   }
 
   const failures = results.filter(result => result.error);
@@ -96,11 +102,13 @@ const processExif = async (client, bucketName, photoKeys, force, concurrency, ex
     console.error(`${failures.length} photo(s) failed EXIF extraction:`);
     for (const failure of failures) console.error(`  ${failure.item.id}: ${failure.error.message}`);
   }
+  return failures.length;
 };
 
 // ── image resizing ────────────────────────────────────────────────────────────
 
-const processImages = async (client, bucketName, photoKeys, objects, concurrency) => {
+// Returns how many photos failed.
+const processImages = async ({ client, bucketName, photoKeys, objects, concurrency, stream, retry }) => {
   console.log('\n── Image processing ─────────────────────────────────────────');
 
   const presentKeys = new Set(objects.map(o => o.Key));
@@ -117,7 +125,7 @@ const processImages = async (client, bucketName, photoKeys, objects, concurrency
 
   if (photosNeedingWork.length === 0) {
     console.log('All thumbnails and web-sized photos up to date.');
-    return;
+    return 0;
   }
 
   const items = photosNeedingWork.map(key => ({
@@ -129,6 +137,7 @@ const processImages = async (client, bucketName, photoKeys, objects, concurrency
   const display = createProgressDisplay({
     label: `Processing ${items.length} photo(s)`,
     items,
+    stream,
   });
 
   let results;
@@ -143,7 +152,7 @@ const processImages = async (client, bucketName, photoKeys, objects, concurrency
       try {
         const original = await withRetry(
           () => downloadObject(client, bucketName, item.id),
-          { onRetry },
+          { ...retry, onRetry },
         );
         display.updateTask(item.id, item.totalBytes ?? 0);
 
@@ -160,11 +169,11 @@ const processImages = async (client, bucketName, photoKeys, objects, concurrency
         await Promise.all([
           thumbnail && withRetry(
             () => uploadObject(client, bucketName, thumbnailKey(item.id), thumbnail),
-            { onRetry },
+            { ...retry, onRetry },
           ),
           web && withRetry(
             () => uploadObject(client, bucketName, webKey(item.id), web),
-            { onRetry },
+            { ...retry, onRetry },
           ),
         ].filter(Boolean));
       } catch (error) {
@@ -184,20 +193,31 @@ const processImages = async (client, bucketName, photoKeys, objects, concurrency
   if (failures.length > 0) {
     console.error(`${failures.length} photo(s) failed:`);
     for (const failure of failures) console.error(`  ${failure.item.id}: ${failure.error.message}`);
-    process.exitCode = 1;
   }
+  return failures.length;
 };
 
 // ── main ──────────────────────────────────────────────────────────────────────
 
-const run = async () => {
-  const args = process.argv.slice(2);
-  const force = args.includes('--force');
-  const { concurrency } = parseConcurrencyFlag(args.filter(arg => arg !== '--force'));
+// A photo without EXIF would be published with its upload time as its date.
+const holdReason = ({ exifFailures, imageFailures, force }) => {
+  const failed = `${exifFailures} photo(s) failed EXIF extraction and ${imageFailures} failed image processing.`;
 
-  const client = createS3Client();
-  const bucketName = getBucketName();
+  // A photo that kept its old entry looks finished to a run without --force.
+  return force && exifFailures > 0
+    ? `${failed}\nThose that had camera details keep the old ones. Run \`npm run process -- --force\` again to redo every photo.`
+    : `${failed}\nRun \`npm run process\` again: it retries just the failures.`;
+};
 
+export const processPhotos = async ({
+  client,
+  bucketName,
+  force = false,
+  concurrency,
+  publish = publishAfterChange,
+  stream = process.stdout,
+  retry,
+}) => {
   console.log('Listing objects...');
   const objects = await listAllObjects(client, bucketName);
   const presentKeys = new Set(objects.map(o => o.Key));
@@ -207,18 +227,43 @@ const run = async () => {
   // The original is the richer source, so prefer it. When it is still queued
   // locally, the web derivative carries the EXIF that keepMetadata() kept.
   const exifSourceKey = (key) => (presentKeys.has(key) ? key : webKey(key));
+  const shared = { client, bucketName, photoKeys, stream, retry };
 
-  await processExif(
-    client, bucketName, photoKeys, force,
-    concurrency ?? EXIF_CONCURRENCY, exifSourceKey,
-  );
-  await processImages(client, bucketName, photoKeys, objects, concurrency ?? IMAGE_CONCURRENCY);
-  await publishAfterChange();
+  const exifFailures = await processExif({
+    ...shared, force, exifSourceKey, concurrency: concurrency ?? EXIF_CONCURRENCY,
+  });
+  const imageFailures = await processImages({
+    ...shared, objects, concurrency: concurrency ?? IMAGE_CONCURRENCY,
+  });
 
-  console.log('\nAll done!');
+  if (exifFailures + imageFailures > 0) {
+    console.error(`\nNot publishing: ${holdReason({ exifFailures, imageFailures, force })}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  if (await publish()) console.log('\nAll done!');
 };
 
-run().catch(err => {
-  console.error('Error:', err.message);
-  process.exit(1);
-});
+// ── entry point ───────────────────────────────────────────────────────────────
+
+const main = async () => {
+  const args = process.argv.slice(2);
+  const { concurrency } = parseConcurrencyFlag(args.filter(arg => arg !== '--force'));
+
+  await processPhotos({
+    client: createS3Client(),
+    bucketName: getBucketName(),
+    force: args.includes('--force'),
+    concurrency,
+  });
+};
+
+const isEntryPoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isEntryPoint) {
+  main().catch(error => {
+    console.error('Error:', error.message);
+    process.exit(1);
+  });
+}

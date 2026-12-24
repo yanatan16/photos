@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { publishList, loadLiveAlbumList, assertHasAlbums } from './publishList.js';
+import { publishList, publishedMessage, loadLiveAlbumList, assertHasAlbums } from './publishList.js';
 
 const LOCAL_PATH = fileURLToPath(new URL('../src/data/photos.json', import.meta.url));
 
@@ -17,8 +17,7 @@ const writeLocal = async () => {
 };
 
 const publish = async () => {
-  const { albums, favorites } = await publishList();
-  console.log(`Published ${albums} album(s), ${favorites} favorite(s).`);
+  console.log(publishedMessage(await publishList()));
 };
 
 try {

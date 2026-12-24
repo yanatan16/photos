@@ -140,20 +140,23 @@ export const createPublisher = ({ load, read, write, syncBlog, lock }) => {
       const list = await load();
       assertHasAlbums(list);
 
+      // Shown after a publish, because a list with the wrong host looks fine
+      // until its images fail to load.
+      const { host } = new URL(list.albums[0].cover);
       const summary = JSON.stringify({ albums: albumSummary(list.albums) });
       const changed = (await read(SUMMARY_KEY)) !== summary;
 
       await write(PHOTOS_KEY, JSON.stringify(list));
       await write(SUMMARY_KEY, summary);
 
-      return { changed, counts: { albums: list.albums.length, favorites: list.favorites.length } };
+      return { changed, result: { albums: list.albums.length, favorites: list.favorites.length, host } };
     } finally {
       release();
     }
   };
 
   const publishOnce = async () => {
-    const { changed, counts } = await writeList();
+    const { changed, result } = await writeList();
 
     if (changed) {
       try {
@@ -163,7 +166,7 @@ export const createPublisher = ({ load, read, write, syncBlog, lock }) => {
       }
     }
 
-    return counts;
+    return result;
   };
 
   let current = null;
@@ -207,14 +210,19 @@ export const publishList = createPublisher({
   lock: createFileLock(),
 });
 
+export const publishedMessage = ({ albums, favorites, host }) =>
+  `Published ${albums} album(s), ${favorites} favorite(s), with images from ${host}.`;
+
 // For command-line scripts, whose own change has already been saved by the time
-// they publish: a failure has to say so, and still fail the command.
+// they publish: a failure has to say so, and still fail the command. Returns
+// whether it published.
 export const publishAfterChange = async (publish = publishList) => {
   try {
-    const { albums, favorites } = await publish();
-    console.log(`Published ${albums} album(s), ${favorites} favorite(s).`);
+    console.log(publishedMessage(await publish()));
+    return true;
   } catch (error) {
     console.error(`\nYour change was saved, but it is not live yet: ${error.message}\nRun \`npm run publish\` to try again.`);
     process.exitCode = 1;
+    return false;
   }
 };

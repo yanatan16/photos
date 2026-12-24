@@ -54,7 +54,7 @@ const setup = ({ load = async () => listOf('a.jpg'), client = fakeS3(), syncBlog
 test('writes data/photos.json, then albums.json, both with Cache-Control no-cache', async () => {
   const { publish, client } = setup();
 
-  assert.deepEqual(await publish(), { albums: 1, favorites: 1 });
+  assert.deepEqual(await publish(), { albums: 1, favorites: 1, host: 'cdn.test' });
 
   assert.deepEqual(client.puts.map(put => put.Key), ['data/photos.json', 'albums.json']);
   for (const put of client.puts) {
@@ -87,7 +87,7 @@ test('a blog sync failure warns but the publish succeeds', async (t) => {
   const warn = t.mock.method(console, 'warn', () => {});
   const { publish } = setup({ syncBlog: async () => { throw new Error('gh is not authenticated'); } });
 
-  assert.deepEqual(await publish(), { albums: 1, favorites: 1 });
+  assert.deepEqual(await publish(), { albums: 1, favorites: 1, host: 'cdn.test' });
 
   assert.match(warn.mock.calls[0].arguments[0], /gh is not authenticated/);
 });
@@ -180,7 +180,7 @@ test('every caller waiting on a failed publish sees it, and the next call works'
   const next = publish();
   await tick();
   gates[2].succeed();
-  assert.deepEqual(await next, { albums: 1, favorites: 1 });
+  assert.deepEqual(await next, { albums: 1, favorites: 1, host: 'cdn.test' });
 });
 
 test('releases the lock when a publish fails', async () => {
@@ -271,7 +271,7 @@ test('publishAfterChange says a failed publish left the change not live', async 
   keepExitCode(t);
   const error = t.mock.method(console, 'error', () => {});
 
-  await publishAfterChange(async () => { throw new Error('socket hang up'); });
+  assert.equal(await publishAfterChange(async () => { throw new Error('socket hang up'); }), false);
 
   const message = error.mock.calls[0].arguments[0];
   assert.match(message, /saved, but it is not live yet/);
@@ -280,10 +280,10 @@ test('publishAfterChange says a failed publish left the change not live', async 
   assert.equal(process.exitCode, 1);
 });
 
-test('publishAfterChange reports the counts', async (t) => {
+test('publishAfterChange reports the counts and where the images are', async (t) => {
   const log = t.mock.method(console, 'log', () => {});
 
-  await publishAfterChange(async () => ({ albums: 2, favorites: 3 }));
+  assert.equal(await publishAfterChange(async () => ({ albums: 2, favorites: 3, host: 'cdn.test' })), true);
 
-  assert.match(log.mock.calls[0].arguments[0], /2 album\(s\), 3 favorite\(s\)/);
+  assert.match(log.mock.calls[0].arguments[0], /2 album\(s\), 3 favorite\(s\).*cdn\.test/);
 });

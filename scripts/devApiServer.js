@@ -2,7 +2,7 @@ import { loadFavorites, saveFavorites } from './favoritesStore.js';
 import { toggleFavorite, albumSlugFromKey, filenameFromKey } from './favorites.js';
 import { loadCovers, saveCovers } from './coversStore.js';
 import { deletePhoto } from './deletePhoto.js';
-import { publishList } from './publishList.js';
+import { publishList, publishedMessage } from './publishList.js';
 
 const readBody = (req) => new Promise((resolve, reject) => {
   let data = '';
@@ -31,10 +31,14 @@ const readKey = async (req) => {
 };
 
 // Publishing takes seconds, so the click is answered first. There is no one
-// left to tell about a failure but the terminal.
-const publishInBackground = () => publishList().catch((error) => {
-  console.error(`Saved, but not live yet: ${error.message}\nRun \`npm run publish\` to try again.`);
-});
+// left to tell how it went but the terminal.
+const publishInBackground = async () => {
+  try {
+    console.log(publishedMessage(await publishList()));
+  } catch (error) {
+    console.error(`Saved, but not live yet: ${error.message}\nRun \`npm run publish\` to try again.`);
+  }
+};
 
 // Wrap a POST handler that needs a `key`: parses body, 400s on missing key,
 // 500s on throw. `handler(key)` returns the JSON response body. Every such
