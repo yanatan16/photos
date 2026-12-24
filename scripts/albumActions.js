@@ -51,6 +51,9 @@ export const loadUnfinishedRename = (path = RECORD_PATH) => {
   }
 };
 
+const unfinishedError = ({ from, to }) =>
+  new Error(`The rename of "${from}" to "${to}" is unfinished. Finish it first, by doing that rename again.`);
+
 // Linked into place, which is all or nothing, and fails if another program has
 // just started a rename.
 const saveRecord = (path, record) => {
@@ -58,13 +61,29 @@ const saveRecord = (path, record) => {
   try {
     writeFileSync(temporary, JSON.stringify(record));
     linkSync(temporary, path);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    throw unfinishedError(loadUnfinishedRename(path) ?? record);
   } finally {
     rmSync(temporary, { force: true });
   }
 };
 
-const unfinishedError = ({ from, to }) =>
-  new Error(`The rename of "${from}" to "${to}" is unfinished. Finish it first, by doing that rename again.`);
+const albumOf = (key) => key.split('/')[0];
+
+// For anything about to change an album or a photo. While a rename is
+// unfinished, its album is under two names: a change made to one could be lost
+// when the rename is finished, and a delete could remove the only copy.
+export const assertNotRenaming = (slugOrKey, { recordPath } = {}) => {
+  const unfinished = loadUnfinishedRename(recordPath);
+  if (unfinished && [unfinished.from, unfinished.to].includes(albumOf(slugOrKey))) throw unfinishedError(unfinished);
+};
+
+// For what works on every album at once.
+export const assertNoUnfinishedRename = ({ recordPath } = {}) => {
+  const unfinished = loadUnfinishedRename(recordPath);
+  if (unfinished) throw unfinishedError(unfinished);
+};
 
 // ── keys and metadata ─────────────────────────────────────────────────────────
 
@@ -73,8 +92,6 @@ const unfinishedError = ({ from, to }) =>
 const inAlbum = (slug) => (key) => key === slug || key.startsWith(`${slug}/`);
 
 const renamer = (from, to) => (key) => to + key.slice(from.length);
-
-const albumOf = (key) => key.split('/')[0];
 
 const dropFromList = (list, slug) => {
   const kept = list.filter(key => !inAlbum(slug)(key));
@@ -175,6 +192,24 @@ const deleteObjects = (client, bucketName, objects) => forEachObject(objects, ({
 
 const versionOf = ({ Size, LastModified, ETag }) => `${Size} ${LastModified.getTime()} ${ETag}`;
 
+const isMultipart = ({ ETag }) => /-\d+"?$/.test(ETag);
+
+// What an object already under the new name is to the one under the old name.
+// Not judged by date: a photo uploaded to the new name is newer too, and the old
+// one, never copied, would then be deleted.
+//
+// An ETag is a hash of the content, except that an object uploaded in parts, as
+// a large original is, gets a hash of its parts. Its copy, written whole, has a
+// plain one that cannot be compared. An uploaded photo of that size would have
+// come in parts as well, so a plain ETag there does mark a copy. It is still
+// copied again, rather than trusted on its size alone.
+const compare = (source, target) => {
+  if (!target) return 'missing';
+  if (source.Size !== target.Size) return 'different';
+  if (source.ETag === target.ETag) return 'copied';
+  return isMultipart(source) && !isMultipart(target) ? 'unproven' : 'different';
+};
+
 // Moves everything out of `from`, running `afterCopy` between the copies and the
 // deletes. An object is deleted only if the version now under the old name is
 // one that the new name has.
@@ -189,14 +224,17 @@ const moveObjects = async ({ client, bucketName, from, to, afterCopy }) => {
   for (let pass = 1; source.length > 0; pass += 1) {
     if (pass > MAX_PASSES) throw new Error(`Something keeps adding photos to "${from}".`);
 
-    // A newer object under the new name is an earlier run's copy, or a photo
-    // uploaded there since. Copying over that one would lose it.
+    // What this run copied is its own to copy over. Anything else may be an
+    // earlier run's copy, or another photo that must not be lost.
     const target = new Map((await list(to)).map(object => [object.Key, object]));
-    for (const object of source) {
-      const existing = target.get(newKeyOf(object.Key));
-      if (!moved.has(object.Key) && existing && existing.LastModified > object.LastModified) {
-        moved.set(object.Key, versionOf(object));
+    for (const object of source.filter(({ Key }) => !moved.has(Key))) {
+      const newKey = newKeyOf(object.Key);
+      const found = compare(object, target.get(newKey));
+      if (found === 'different') {
+        throw new Error(`"${object.Key}" and "${newKey}" differ, so neither was changed. `
+          + 'Move one of them out of both albums in the S3 console.');
       }
+      if (found === 'copied') moved.set(object.Key, versionOf(object));
     }
 
     await forEachObject(source.filter(object => !isMoved(object)), async (object) => {
@@ -326,25 +364,42 @@ export const deleteAlbum = async ({
   clear = invalidateCdn,
   recordPath = RECORD_PATH,
 }) => {
-  // Its photos may be split between the two names, so deleting what looks like
-  // a leftover copy could delete the only one.
-  const unfinished = loadUnfinishedRename(recordPath);
-  if (unfinished && [unfinished.from, unfinished.to].includes(slug)) throw unfinishedError(unfinished);
+  assertNotRenaming(slug, { recordPath });
 
-  // First, for two reasons: a damaged queue stops this before anything changes,
-  // and a queued original would bring the album back when it uploads.
-  await queue.update((entries) => {
-    const kept = entries.filter(entry => !isWaitingFor(slug)(entry));
-    return kept.length === entries.length ? entries : kept;
-  });
+  // Both read before anything changes, so that a damaged queue or an expired
+  // sign-in stops this with the album whole.
+  queue.load();
+  const list = () => listAllObjects(client, bucketName, `${slug}/`);
+  let objects = await list();
+
+  // Resolves to whether there were any.
+  const dropWaiting = async () => {
+    let dropped = false;
+    await queue.update((entries) => {
+      const kept = entries.filter(entry => !isWaitingFor(slug)(entry));
+      dropped = kept.length < entries.length;
+      return dropped ? kept : entries;
+    });
+    return dropped;
+  };
 
   try {
-    const objects = await listAllObjects(client, bucketName, `${slug}/`);
     let cdnError;
     // Cleared even after a partial failure, so that no deleted photo is left
     // being served.
     try {
-      await deleteObjects(client, bucketName, objects);
+      // Repeated until nothing is left, because another program may be adding
+      // photos. The queue goes first: a waiting original would bring the album
+      // back when it uploads.
+      let dropped;
+      let pass = 0;
+      do {
+        pass += 1;
+        if (pass > MAX_PASSES) throw new Error(`Something keeps adding photos to "${slug}".`);
+        dropped = await dropWaiting();
+        await deleteObjects(client, bucketName, objects);
+        objects = await list();
+      } while (dropped || objects.length > 0);
     } finally {
       cdnError = await clearAlbums(clear, [slug]);
     }

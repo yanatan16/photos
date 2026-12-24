@@ -10,6 +10,7 @@ import { makeThumbnail, makeWebSized } from './derivatives.js';
 import { parseExif } from './exif.js';
 import { EXIF_CACHE_KEY } from './exifStore.js';
 import { createJsonStore } from './jsonStore.js';
+import { assertNoUnfinishedRename } from './albumActions.js';
 import { publishAfterChange } from './publishList.js';
 
 // ── constants ─────────────────────────────────────────────────────────────────
@@ -236,7 +237,11 @@ export const processPhotos = async ({
   stream = process.stdout,
   retry,
   lock,
+  recordPath,
 }) => {
+  // It may work on any album, and would add derivatives to a half-moved one.
+  assertNoUnfinishedRename({ recordPath });
+
   console.log('Listing objects...');
   const objects = await listAllObjects(client, bucketName);
   const presentKeys = new Set(objects.map(o => o.Key));

@@ -3,6 +3,7 @@ import { createS3Client, getBucketName } from './s3client.js';
 import { parseConcurrencyFlag } from './concurrency.js';
 import { createHookedDisplay } from './progress.js';
 import { assertAlbumSlug } from './keys.js';
+import { assertNotRenaming } from './albumActions.js';
 import { warnCdnNotCleared } from './cdn.js';
 import { createPendingQueue } from './pendingOriginals.js';
 import { listAlbumKeys } from './s3list.js';
@@ -111,6 +112,7 @@ const run = async () => {
   if (deploy) console.log('--deploy is no longer needed: uploads publish on their own.');
 
   assertAlbumSlug(folder);
+  assertNotRenaming(folder);
 
   const { files: foundFiles, skipped } = partitionCandidates(expandPaths(paths));
   for (const note of skipped) console.warn(`Skipped: ${note}`);

@@ -1,6 +1,7 @@
 import { updateLensOverrides } from './lensOverridesStore.js';
 import { setLensOverride } from './lensOverrides.js';
 import { favoriteKey as photoKey } from './favorites.js';
+import { assertNotRenaming } from './albumActions.js';
 import { publishAfterChange } from './publishList.js';
 
 const run = async () => {
@@ -10,6 +11,8 @@ const run = async () => {
   if (!albumSlug || !filename) {
     throw new Error('Usage: npm run set-lens -- <album-slug> <photo-filename> "<lens name>" (omit lens name to clear)');
   }
+
+  assertNotRenaming(albumSlug);
 
   const key = photoKey(albumSlug, filename);
   let action;

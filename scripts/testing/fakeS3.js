@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { Readable } from 'stream';
 
 // An in-memory S3 for tests: enough of the client for the commands the scripts
@@ -14,6 +15,11 @@ const toBuffer = async (body = '') => {
   for await (const chunk of body) chunks.push(Buffer.from(chunk));
   return Buffer.concat(chunks);
 };
+
+// As S3 does it: the MD5 of the content, except that an object uploaded in parts
+// gets a hash of its parts' hashes, marked with their number.
+const md5 = (body) => createHash('md5').update(body).digest('hex');
+const etagOf = (body, parts) => (parts ? `"${md5(md5(body))}-${parts}"` : `"${md5(body)}"`);
 
 // 'bytes=0-99', 'bytes=100-' or 'bytes=-100'.
 const slice = (buffer, range) => {
@@ -40,11 +46,14 @@ export const createFakeS3 = (initial = {}) => {
   const store = (key, body, { ContentType, CacheControl }) => {
     objects.set(key, body);
     details.set(key, { ContentType, CacheControl, LastModified: new Date() });
+    return { ETag: etagOf(body) };
   };
 
   const describe = (key, missing) => {
     if (!objects.has(key)) throw s3Error(missing, 404);
-    return { LastModified: started, ...details.get(key), ContentLength: objects.get(key).length };
+    const { parts, ...rest } = details.get(key) ?? {};
+    const body = objects.get(key);
+    return { LastModified: started, ...rest, ContentLength: body.length, ETag: etagOf(body, parts) };
   };
 
   const commands = {
@@ -54,16 +63,14 @@ export const createFakeS3 = (initial = {}) => {
       return { ...found, ContentLength: part.length, Body: bodyOf(part) };
     },
     HeadObjectCommand: ({ Key }) => describe(Key, 'NotFound'),
-    PutObjectCommand: async (input) => {
-      store(input.Key, await toBuffer(input.Body), input);
-      return {};
-    },
+    PutObjectCommand: async (input) => store(input.Key, await toBuffer(input.Body), input),
     CopyObjectCommand: (input) => {
       const [, ...path] = input.CopySource.replace(/^\//, '').split('/');
       const source = decodeURIComponent(path.join('/'));
       const found = describe(source, 'NoSuchKey');
-      store(input.Key, objects.get(source), input.MetadataDirective === 'REPLACE' ? input : found);
-      return {};
+      // A copy is written whole, so a copied multipart object gets a plain ETag.
+      const { ETag } = store(input.Key, objects.get(source), input.MetadataDirective === 'REPLACE' ? input : found);
+      return { CopyObjectResult: { ETag } };
     },
     // S3 reports success for a key that does not exist.
     DeleteObjectCommand: ({ Key }) => {
@@ -83,8 +90,8 @@ export const createFakeS3 = (initial = {}) => {
       const truncated = keys.length > page.length;
       return {
         Contents: page.length === 0 ? undefined : page.map((Key) => {
-          const { ContentLength, LastModified } = describe(Key);
-          return { Key, Size: ContentLength, LastModified };
+          const { ContentLength, LastModified, ETag } = describe(Key);
+          return { Key, Size: ContentLength, LastModified, ETag };
         }),
         KeyCount: page.length,
         IsTruncated: truncated,
@@ -114,6 +121,8 @@ export const createFakeS3 = (initial = {}) => {
   return {
     client,
     objects,
+    // Gives an object the ETag of one uploaded in several parts.
+    markMultipart: (key, parts = 2) => { details.set(key, { ...details.get(key), parts }); },
     // Every such call fails until it is set again with no error.
     failOn: (commandName, key, error) => { failures.set(failureId(commandName, key), error); },
   };

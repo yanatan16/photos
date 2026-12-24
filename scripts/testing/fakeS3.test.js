@@ -51,6 +51,22 @@ test('put, head, copy and delete', async () => {
   assert.deepEqual([...s3.objects.keys()], ['b/x.jpg']);
 });
 
+test('an ETag follows the content, and a multipart one is lost by copying', async () => {
+  const s3 = createFakeS3({ 'a/1.jpg': 'photo', 'a/2.jpg': 'photo', 'a/3.jpg': 'other' });
+  s3.markMultipart('a/2.jpg');
+  const plain = '"5ae0c1c8a5260bc7b6648f6fbd115c35"';
+
+  assert.equal((await send(s3, PutObjectCommand, { Key: 'b/1.jpg', Body: 'photo' })).ETag, plain);
+  assert.equal((await send(s3, CopyObjectCommand, { CopySource: 'bucket/a/2.jpg', Key: 'b/2.jpg' })).CopyObjectResult.ETag, plain);
+
+  const etags = Object.fromEntries((await listAllObjects(s3.client, 'bucket')).map(({ Key, ETag }) => [Key, ETag]));
+  assert.equal(etags['a/1.jpg'], plain);
+  assert.match(etags['a/2.jpg'], /^"[0-9a-f]{32}-2"$/);
+  assert.notEqual(etags['a/3.jpg'], plain);
+  assert.equal(etags['b/2.jpg'], plain);
+  assert.equal((await send(s3, HeadObjectCommand, { Key: 'a/2.jpg' })).ETag, etags['a/2.jpg']);
+});
+
 test('listing is paginated, sorted and filtered by prefix', async () => {
   const names = Array.from({ length: 1001 }, (_, i) => `a/${String(i).padStart(4, '0')}.jpg`);
   const s3 = createFakeS3(Object.fromEntries([...names].reverse().concat('b/1.jpg').map(key => [key, 'xy'])));

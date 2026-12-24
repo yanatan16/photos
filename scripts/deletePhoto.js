@@ -9,6 +9,7 @@ import { COVERS_KEY } from './coversStore.js';
 import { LENS_OVERRIDES_KEY } from './lensOverridesStore.js';
 import { EXIF_CACHE_KEY } from './exifStore.js';
 import { setLensOverride } from './lensOverrides.js';
+import { assertNotRenaming } from './albumActions.js';
 import { createPendingQueue } from './pendingOriginals.js';
 
 // ── pure helpers ──────────────────────────────────────────────────────────────
@@ -32,7 +33,10 @@ export const deletePhoto = async (key, {
   clear = clearCdn,
   queue = createPendingQueue(),
   lock,
+  recordPath,
 } = {}) => {
+  assertNotRenaming(key, { recordPath });
+
   // Fails on a damaged queue before anything is deleted, since the photo could
   // not then be taken out of it.
   queue.load();

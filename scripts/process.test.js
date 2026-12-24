@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'fs';
+import { join } from 'path';
 import { Writable } from 'stream';
 import { processPhotos } from './process.js';
 import { createFakeS3 } from './testing/fakeS3.js';
-import { noLock } from './testing/tempDir.js';
+import { noLock, tempDir } from './testing/tempDir.js';
 
 const CACHE_KEY = 'exif-cache.json';
 
@@ -50,6 +52,7 @@ const setup = (t, bucket, { published = true, ...options } = {}) => {
   t.mock.method(console, 'log', (line) => lines.push(line));
   t.mock.method(console, 'error', (line) => lines.push(line));
 
+  const recordPath = join(tempDir(t), 'rename.json');
   const calls = { publishes: 0 };
   const run = () => processPhotos({
     client: bucket,
@@ -58,10 +61,20 @@ const setup = (t, bucket, { published = true, ...options } = {}) => {
     stream: new Writable({ write: (chunk, encoding, done) => done() }),
     retry: { attempts: 2, baseDelayMs: 0 },
     lock: noLock,
+    recordPath,
     ...options,
   });
-  return { run, calls, output: () => lines.join('\n') };
+  return { run, calls, recordPath, output: () => lines.join('\n') };
 };
+
+test('does nothing while an album rename is unfinished', async (t) => {
+  const client = { send: async () => assert.fail('no request expected') };
+  const { run, calls, recordPath } = setup(t, client);
+  writeFileSync(recordPath, '{"from":"italy","to":"rome"}');
+
+  await assert.rejects(run(), /"italy" to "rome".*Finish/s);
+  assert.equal(calls.publishes, 0);
+});
 
 test('publishes once every photo has its camera details', async (t) => {
   const bucket = fakeBucket({ photos: ['a.jpg', 'b.jpg'], cache: { 'italy/a.jpg': { camera: 'X' } } });

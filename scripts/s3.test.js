@@ -166,6 +166,42 @@ test('mv moves one file and clears its old and new keys', async (t) => {
   assert.deepEqual(s3.cleared, ['a/.web/2 1+2.jpg', 'b/.web/2 1+2.jpg']);
 });
 
+test('mv and rm of one file refuse an album that is half renamed', async (t) => {
+  const s3 = setup(t);
+  writeFileSync(s3.recordPath, '{"from":"a","to":"c"}');
+  const before = s3.keys();
+
+  await assert.rejects(s3.mv('a/1.jpg', 'b/1.jpg'), /"a" to "c".*Finish/s);
+  await assert.rejects(s3.mv('b/3.jpg', 'c/3.jpg'), /"a" to "c".*Finish/s);
+  await assert.rejects(s3.rm('a/1.jpg'), /"a" to "c".*Finish/s);
+  await assert.rejects(s3.rm('a/.web'), /"a" to "c".*Finish/s);
+  assert.deepEqual(s3.keys(), before);
+
+  await s3.rm('b/3.jpg');
+  assert.deepEqual(s3.keys(), before.filter(key => key !== 'b/3.jpg'));
+});
+
+test('mv says that a folder inside an album cannot be moved', async (t) => {
+  const s3 = setup(t);
+  await assert.rejects(s3.mv('a/.web', 'c'), /"a\/\.web" is a folder inside an album/);
+});
+
+test('rm removes a damaged root file', async (t) => {
+  const s3 = setup(t);
+  s3.s3.objects.set('exif-cache.json', Buffer.from('{ half'));
+  await s3.rm('exif-cache.json');
+  assert.equal(s3.s3.objects.has('exif-cache.json'), false);
+  assert.deepEqual(s3.cleared, ['exif-cache.json']);
+});
+
+test('rm removes a root file though the queue is damaged', async (t) => {
+  const s3 = setup(t, { queue: damagedQueue });
+  s3.s3.objects.set('stray.txt', Buffer.from('stray'));
+  await s3.rm('stray.txt');
+  assert.equal(s3.s3.objects.has('stray.txt'), false);
+  assert.match(s3.printed('warn'), /pending-originals\.json is damaged/);
+});
+
 test('rm removes one file, and warns if its original is waiting', async (t) => {
   const s3 = setup(t);
   await s3.rm('a/1.jpg');

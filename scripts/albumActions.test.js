@@ -4,7 +4,9 @@ import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { setTimeout as delay } from 'timers/promises';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
-import { deleteAlbum, hasAlbumReferences, renameAlbum } from './albumActions.js';
+import {
+  assertNoUnfinishedRename, assertNotRenaming, deleteAlbum, hasAlbumReferences, renameAlbum,
+} from './albumActions.js';
 import { createJsonStore } from './jsonStore.js';
 import { createPendingQueue } from './pendingOriginals.js';
 import { createFakeS3 } from './testing/fakeS3.js';
@@ -29,6 +31,9 @@ const METADATA = {
   'exif-cache.json': { 'fall/DSC 1+2.jpg': { iso: 'ISO 100' }, 'fall/b.jpg': {}, 'fall-2/b.jpg': {} },
 };
 
+// Uploaded in parts, as a full-size original is, so its copy's ETag differs.
+const MULTIPART = 'fall/DSC 1+2.jpg';
+
 const QUEUE = [
   { localPath: '/photos/b.jpg', key: 'fall/b.jpg' },
   { localPath: '/photos/other.jpg', key: 'fall-2/b.jpg' },
@@ -42,6 +47,7 @@ const setup = (t, { objects = {}, metadata = {}, entries = QUEUE } = {}) => {
   const dir = tempDir(t);
   const stored = Object.entries({ ...METADATA, ...metadata }).map(([key, value]) => [key, JSON.stringify(value)]);
   const s3 = createFakeS3({ ...FALL, ...FALL_2, ...objects, ...Object.fromEntries(stored) });
+  s3.markMultipart(MULTIPART);
 
   const queuePath = join(dir, 'pending.json');
   writeFileSync(queuePath, JSON.stringify(entries));
@@ -229,6 +235,9 @@ test('a damaged queue stops a rename and a delete before anything changes', asyn
   assert.deepEqual(album.snapshot(), before);
 });
 
+const upload = ({ s3 }, key, body) =>
+  s3.client.send(new PutObjectCommand({ Bucket: 'bucket', Key: key, Body: body }));
+
 const interrupt = async (album, name, key) => {
   album.s3.failOn(name, key, new Error('socket hang up'));
   await assert.rejects(album.rename(), /"fall" to "autumn".*socket hang up.*again/s);
@@ -242,7 +251,7 @@ test('an unfinished rename holds up other renames, and a delete of either album'
   await refuses(album, { from: 'fall-2', to: 'winter' }, /"fall" to "autumn".*Finish/s);
   await refuses(album, { from: 'autumn', to: 'fall' }, /"fall" to "autumn".*Finish/s);
   const before = album.snapshot();
-  for (const slug of ['fall', 'autumn']) {
+  for (const slug of ['fall', 'autumn', 'fall/.web']) {
     await assert.rejects(album.remove({ slug }), /"fall" to "autumn".*Finish/s);
   }
   assert.deepEqual(album.snapshot(), before);
@@ -250,6 +259,34 @@ test('an unfinished rename holds up other renames, and a delete of either album'
   await album.remove({ slug: 'fall-2' });
   await album.rename();
   assert.deepEqual(under(album.s3.objects, 'fall'), []);
+});
+
+test('assertNotRenaming refuses changes to either album of an unfinished rename', async (t) => {
+  const album = setup(t);
+  const check = (slugOrKey) => () => assertNotRenaming(slugOrKey, { recordPath: album.recordPath });
+  check('fall')();
+  await interrupt(album, 'CopyObjectCommand', 'autumn/.web/b.jpg');
+
+  for (const key of ['fall', 'fall/b.jpg', 'autumn', 'autumn/.web/b.jpg']) {
+    assert.throws(check(key), /"fall" to "autumn".*Finish/s);
+  }
+  check('fall-2/b.jpg')();
+  assert.throws(() => assertNoUnfinishedRename({ recordPath: album.recordPath }), /"fall" to "autumn".*Finish/s);
+
+  await album.rename();
+  check('fall')();
+  assertNoUnfinishedRename({ recordPath: album.recordPath });
+});
+
+test('a rename started at the same moment as another says so', async (t) => {
+  const album = setup(t);
+  // After the check for a record, and before this rename saves its own.
+  album.hooks.on = once('GetObjectCommand', 'exif-cache.json', () => {
+    writeFileSync(album.recordPath, '{"from":"fall-2","to":"winter"}');
+  });
+  await assert.rejects(album.rename(), /"fall-2" to "winter".*Finish/s);
+  assert.deepEqual(under(album.s3.objects, 'autumn'), []);
+  assert.equal(readFileSync(album.recordPath, 'utf8'), '{"from":"fall-2","to":"winter"}');
 });
 
 test('a damaged rename record is reported, not ignored', async (t) => {
@@ -262,9 +299,6 @@ test('a resumed rename keeps what is newer under the new name', async (t) => {
   const album = setup(t);
   await interrupt(album, 'DeleteObjectCommand', 'fall/.web/b.jpg');
 
-  // Only the photo whose delete failed is still under both names.
-  await delay(5);
-  await album.s3.client.send(new PutObjectCommand({ Bucket: 'bucket', Key: 'autumn/.web/b.jpg', Body: 'newer web b' }));
   album.put('album-covers.json', { ...album.json('album-covers.json'), autumn: 'DSC 1+2.jpg' });
   album.put('lens-overrides.json', { ...album.json('lens-overrides.json'), 'autumn/b.jpg': '40mm' });
   album.put('favorites.json', [...album.json('favorites.json'), 'autumn/new.jpg']);
@@ -272,13 +306,42 @@ test('a resumed rename keeps what is newer under the new name', async (t) => {
 
   await album.rename();
 
-  assert.equal(album.s3.objects.get('autumn/.web/b.jpg').toString(), 'newer web b');
   assert.deepEqual(album.json('album-covers.json'), { autumn: 'DSC 1+2.jpg', 'fall-2': 'b.jpg' });
   assert.equal(album.json('lens-overrides.json')['autumn/b.jpg'], '40mm');
   assert.deepEqual(album.json('favorites.json'),
     ['autumn/b.jpg', 'fall-2/b.jpg', 'autumn/DSC 1+2.jpg', 'autumn/new.jpg']);
   assert.deepEqual(album.queue.load().filter(({ key }) => key === 'autumn/b.jpg'),
     [{ localPath: '/photos/newer.jpg', key: 'autumn/b.jpg' }]);
+});
+
+// Being newer does not make it the copy: the original may never have been copied.
+for (const [kind, body] of [['of another size', 'a different photo'], ['of the same size', 'WEB B']]) {
+  test(`a resumed rename stops at a different photo ${kind} under the new name`, async (t) => {
+    const album = setup(t);
+    await interrupt(album, 'CopyObjectCommand', 'autumn/.web/b.jpg');
+    await delay(5);
+    await upload(album, 'autumn/.web/b.jpg', body);
+    const before = album.snapshot();
+
+    await assert.rejects(album.rename(), /"fall\/\.web\/b\.jpg" and "autumn\/\.web\/b\.jpg" differ/);
+    assert.deepEqual(album.snapshot(), before);
+
+    // Once the other photo is out of the way, the rename can finish.
+    album.s3.objects.delete('autumn/.web/b.jpg');
+    await album.rename();
+    assertRenamed(album);
+  });
+}
+
+test('a resumed rename does not take one multipart photo for another', async (t) => {
+  const album = setup(t);
+  await interrupt(album, 'CopyObjectCommand', renamed(MULTIPART));
+  await upload(album, renamed(MULTIPART), 'ORIGINAL 1');
+  album.s3.markMultipart(renamed(MULTIPART));
+  const before = album.snapshot();
+
+  await assert.rejects(album.rename(), /differ/);
+  assert.deepEqual(album.snapshot(), before);
 });
 
 test('details left behind by deleted photos do not replace the real ones', async (t) => {
@@ -307,9 +370,8 @@ test('a photo added or replaced under the old name during a rename is moved too'
   // The covers are first written after the copies and before the second listing.
   album.hooks.on = once('PutObjectCommand', 'album-covers.json', async () => {
     await delay(5);
-    const put = (key, body) => album.s3.client.send(new PutObjectCommand({ Bucket: 'bucket', Key: key, Body: body }));
-    await put('fall/new.jpg', 'new');
-    await put('fall/.web/b.jpg', 'replaced');
+    await upload(album, 'fall/new.jpg', 'new');
+    await upload(album, 'fall/.web/b.jpg', 'replaced');
     await album.queue.add({ localPath: '/photos/new.jpg', key: 'fall/new.jpg' });
   });
 
@@ -380,6 +442,25 @@ test('delete can be run again after a failure', async (t) => {
     await album.remove();
     assertDeleted(album);
   });
+});
+
+test('delete changes nothing when S3 cannot be listed', async (t) => {
+  const album = setup(t);
+  const before = album.snapshot();
+  album.hooks.on = ({ name }) => { if (name === 'ListObjectsV2Command') throw new Error('sign-in expired'); };
+  await assert.rejects(album.remove(), /sign-in expired/);
+  assert.deepEqual(album.queue.load(), QUEUE);
+  assert.deepEqual(album.snapshot(), before);
+});
+
+test('delete also removes a photo added while it runs', async (t) => {
+  const album = setup(t);
+  album.hooks.on = once('DeleteObjectCommand', 'fall/.web/b.jpg', async () => {
+    await upload(album, 'fall/.web/new.jpg', 'new');
+    await album.queue.add({ localPath: '/photos/new.jpg', key: 'fall/new.jpg' });
+  });
+  await album.remove();
+  assertDeleted(album);
 });
 
 test('a delete that stops partway still clears the CDN and says to run it again', async (t) => {

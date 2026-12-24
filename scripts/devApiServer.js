@@ -1,6 +1,7 @@
 import { loadFavorites, updateFavorites } from './favoritesStore.js';
 import { toggleFavorite, albumSlugFromKey, filenameFromKey } from './favorites.js';
 import { loadCovers, updateCovers } from './coversStore.js';
+import { assertNotRenaming } from './albumActions.js';
 import { deletePhoto } from './deletePhoto.js';
 import { publishList, publishedMessage } from './publishList.js';
 
@@ -70,6 +71,7 @@ export const devApiPlugin = () => ({
     });
 
     server.middlewares.use('/__favorites', postWithKey(async (key) => {
+      assertNotRenaming(key);
       let action;
       const favorites = await updateFavorites((current) => {
         const toggled = toggleFavorite(current, key);
@@ -80,6 +82,7 @@ export const devApiPlugin = () => ({
     }));
 
     server.middlewares.use('/__cover', postWithKey(async (key) => {
+      assertNotRenaming(key);
       const covers = await updateCovers(current => ({
         ...current,
         [albumSlugFromKey(key)]: filenameFromKey(key),

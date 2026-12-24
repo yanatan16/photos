@@ -1,4 +1,4 @@
-import { CopyObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { createS3Client, getBucketName } from './s3client.js';
 import { formatBytes } from './format.js';
 import { createPendingQueue, pendingEntriesUnder } from './pendingOriginals.js';
@@ -6,8 +6,9 @@ import { listAllObjects } from './s3list.js';
 import { assertAlbumSlug, copySource } from './keys.js';
 import { invalidateCdn, warnCdnNotCleared } from './cdn.js';
 import {
-  deleteAlbum, hasAlbumReferences, loadUnfinishedRename, renameAlbum,
+  assertNotRenaming, deleteAlbum, hasAlbumReferences, loadUnfinishedRename, renameAlbum,
 } from './albumActions.js';
+import { isMissingObject } from './jsonStore.js';
 import { publishAfterChange } from './publishList.js';
 import { pathToFileURL } from 'url';
 
@@ -66,7 +67,8 @@ const clearOrWarn = async (clear, keys) => {
   }
 };
 
-const mvFile = async (client, bucketName, [src, dest], { clear, queue }) => {
+const mvFile = async (client, bucketName, [src, dest], { clear, queue, recordPath }) => {
+  for (const key of [src, dest]) assertNotRenaming(key, { recordPath });
   console.log(`${src} → ${dest}`);
 
   // Old and new keys, for clearing the CDN.
@@ -109,8 +111,12 @@ export const mv = async (client, bucketName, [src, dest], {
   };
 
   if (objects.length === 0 && !isUnfinishedRename()) {
-    await mvFile(client, bucketName, [src, dest], { clear, queue });
+    await mvFile(client, bucketName, [src, dest], { clear, queue, recordPath });
     return;
+  }
+
+  if (src.includes('/')) {
+    throw new Error(`"${src}" is a folder inside an album. Only a whole album or a single file can be moved.`);
   }
 
   console.log(`Renaming album "${src}" → "${dest}" (${objects.length} objects)`);
@@ -120,7 +126,18 @@ export const mv = async (client, bucketName, [src, dest], {
   if (cdnError) warnCdnNotCleared(cdnError);
 };
 
-const rmFile = async (client, bucketName, key, { clear, queue }) => {
+const objectExists = async (client, bucketName, key) => {
+  try {
+    await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }));
+    return true;
+  } catch (error) {
+    if (isMissingObject(error)) return false;
+    throw error;
+  }
+};
+
+const rmFile = async (client, bucketName, key, { clear, queue, recordPath }) => {
+  assertNotRenaming(key, { recordPath });
   console.log(`Removing ${key}`);
   await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
   await clearOrWarn(clear, [key]);
@@ -134,12 +151,15 @@ export const rm = async (client, bucketName, [key], {
 
   const objects = await listAllObjects(client, bucketName, `${key}/`);
 
-  // A delete cut off near its end has removed every photo already.
+  // A delete cut off near its end has removed every photo already. A root file
+  // is ruled out first, as it may be the damaged one that this looks in.
   const isUnfinishedDelete = async () =>
-    !key.includes('/') && hasAlbumReferences({ slug: key, queue, stores });
+    !key.includes('/')
+    && !(await objectExists(client, bucketName, key))
+    && hasAlbumReferences({ slug: key, queue, stores });
 
   if (objects.length === 0 && !(await isUnfinishedDelete())) {
-    await rmFile(client, bucketName, key, { clear, queue });
+    await rmFile(client, bucketName, key, { clear, queue, recordPath });
     return;
   }
 

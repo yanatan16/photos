@@ -1,4 +1,5 @@
 import { updateCovers } from './coversStore.js';
+import { assertNotRenaming } from './albumActions.js';
 import { publishAfterChange } from './publishList.js';
 
 const run = async () => {
@@ -7,6 +8,8 @@ const run = async () => {
   if (!albumSlug || !filename) {
     throw new Error('Usage: node scripts/set-cover.js <album-slug> <photo-filename>');
   }
+
+  assertNotRenaming(albumSlug);
 
   let previous;
   await updateCovers((covers) => {
