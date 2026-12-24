@@ -48,18 +48,23 @@ export const deletePhoto = async (key, {
     await clear(objectKeys);
   }
 
-  // A queued original is uploaded by a later `upload:originals` run regardless
-  // of what has since happened in S3. Leaving it queued after a delete would
-  // re-publish the original (with no derivatives) and resurrect this photo.
-  await queue.remove(key);
-
   const update = (storeKey, fallback, change) =>
     createJsonStore(storeKey, fallback, { client, bucketName, lock }).update(change);
 
-  await update(FAVORITES_KEY, [], favorites =>
-    (favorites.includes(key) ? removeKey(favorites, key) : favorites));
-  await update(COVERS_KEY, {}, covers =>
-    clearCoverIfMatches(covers, albumSlugFromKey(key), filenameFromKey(key)));
-  await update(LENS_OVERRIDES_KEY, {}, overrides => setLensOverride(overrides, key, '').overrides);
-  await update(EXIF_CACHE_KEY, {}, cache => without(cache, key));
+  try {
+    // A queued original is uploaded by a later `upload:originals` run regardless
+    // of what has since happened in S3. Leaving it queued after a delete would
+    // re-publish the original (with no derivatives) and resurrect this photo.
+    await queue.remove(key);
+
+    await update(FAVORITES_KEY, [], favorites =>
+      (favorites.includes(key) ? removeKey(favorites, key) : favorites));
+    await update(COVERS_KEY, {}, covers =>
+      clearCoverIfMatches(covers, albumSlugFromKey(key), filenameFromKey(key)));
+    await update(LENS_OVERRIDES_KEY, {}, overrides => setLensOverride(overrides, key, '').overrides);
+    await update(EXIF_CACHE_KEY, {}, cache => without(cache, key));
+  } catch (error) {
+    throw new Error(`${key}: the photo's files are deleted, but its cleanup is unfinished: ${error.message}`
+      + '\nDelete it again to finish.', { cause: error });
+  }
 };

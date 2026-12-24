@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseArgs, exifFromResults, publishSkipReason, publishIfComplete } from './upload-photos.js';
+import { parseArgs, exifFromResults, publishSkipReason, publishIfComplete, reportUpload } from './upload-photos.js';
 
 // ── parseArgs ─────────────────────────────────────────────────────────────────
 
@@ -238,4 +238,26 @@ test('publishIfComplete does not publish when the cache cannot be read', async (
   assert.equal(published, false);
   assert.equal(exitCode, 1);
   assert.match(message, /Could not check.*socket hang up/s);
+});
+
+// ── reportUpload ──────────────────────────────────────────────────────────────
+
+test('a damaged queue does not hide failures or stop the publish decision', async (t) => {
+  const before = process.exitCode;
+  t.after(() => { process.exitCode = before; });
+  t.mock.method(console, 'log', () => {});
+  const error = t.mock.method(console, 'error', () => {});
+  let decided = false;
+
+  await reportUpload({
+    failures: [failed('a/two.jpg')],
+    queue: { load: () => { throw new Error('the queue is damaged'); } },
+    publish: async () => { decided = true; },
+  });
+
+  assert.equal(decided, true);
+  assert.equal(process.exitCode, 1);
+  const printed = error.mock.calls.map(call => call.arguments[0]).join('\n');
+  assert.match(printed, /a\/two\.jpg: socket hang up[\s\S]*the queue is damaged/);
+  process.exitCode = before;
 });

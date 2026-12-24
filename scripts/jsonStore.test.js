@@ -33,14 +33,28 @@ test('load throws on any other failure instead of returning the fallback', async
   await assert.rejects(storeFor(bodyClient('not json')).load(), SyntaxError);
 });
 
-test('save writes the data as JSON under the key', async () => {
+test('update writes the data as JSON under the key', async () => {
   const inputs = [];
-  await storeFor({ send: async (command) => { inputs.push(command.input); } }).save(['a/b.jpg']);
+  const client = {
+    send: async ({ constructor, input }) => {
+      if (constructor.name === 'GetObjectCommand') throw awsError('NoSuchKey', 404);
+      inputs.push(input);
+      return {};
+    },
+  };
+
+  await createJsonStore('favorites.json', [], { client, bucketName: 'bucket', lock: noLock })
+    .update(() => ['a/b.jpg']);
 
   assert.equal(inputs[0].Bucket, 'bucket');
   assert.equal(inputs[0].Key, 'favorites.json');
   assert.equal(inputs[0].ContentType, 'application/json');
   assert.deepEqual(JSON.parse(inputs[0].Body), ['a/b.jpg']);
+});
+
+// A save outside `update` would skip the lock.
+test('a store offers no unlocked save', () => {
+  assert.equal(storeFor(bodyClient('[]')).save, undefined);
 });
 
 test('isMissingObject recognises an absent object', () => {

@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, writeFileSync } from 'fs';
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { createExclusive, createFileLock } from './fileLock.js';
 
@@ -28,7 +28,11 @@ export const parsePending = (text) => {
 
 // ── queue ─────────────────────────────────────────────────────────────────────
 
-export const createPendingQueue = ({ path = PENDING_PATH } = {}) => {
+export const createPendingQueue = ({
+  path = PENDING_PATH,
+  write = writeFileSync,
+  rename = renameSync,
+} = {}) => {
   // Only a missing file is an empty queue. A damaged one still lists originals
   // waiting to upload, so reading it as empty would lose them.
   const load = () => {
@@ -49,8 +53,17 @@ export const createPendingQueue = ({ path = PENDING_PATH } = {}) => {
   // Renamed into place, so that a reader never sees half a file.
   const save = (entries) => {
     const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(temporary, JSON.stringify(entries, null, 2));
-    renameSync(temporary, path);
+    try {
+      write(temporary, JSON.stringify(entries, null, 2));
+      rename(temporary, path);
+    } catch (error) {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // There may be nothing to remove, and the first error is the one to report.
+      }
+      throw error;
+    }
   };
 
   // Upload workers and other programs all append to the same file, so the read

@@ -40,6 +40,32 @@ const listPresentKeys = async (client, bucketName, keys) => {
   return new Set(listings.flatMap(listing => [...listing]));
 };
 
+// ── report ────────────────────────────────────────────────────────────────────
+
+// A queue damaged during the run is reported last, so that it cannot hide the
+// failures.
+export const reportPending = ({ failures, queue }) => {
+  let queueError;
+  try {
+    console.log(`${queue.load().length} still pending.`);
+  } catch (error) {
+    queueError = error;
+  }
+
+  if (failures.length > 0) {
+    console.error('\nFailed:');
+    for (const failure of failures) {
+      console.error(`  ${failure.item.key}: ${failure.error.message}`);
+    }
+    process.exitCode = 1;
+  }
+
+  if (queueError) {
+    console.error(`\nError: ${queueError.message}`);
+    process.exitCode = 1;
+  }
+};
+
 // ── main ──────────────────────────────────────────────────────────────────────
 
 const run = async () => {
@@ -134,15 +160,7 @@ const run = async () => {
 
   const failures = results.filter(result => result.error);
   console.log(`\n${results.length - failures.length}/${results.length} original(s) uploaded.`);
-  console.log(`${queue.load().length} still pending.`);
-
-  if (failures.length > 0) {
-    console.error('\nFailed:');
-    for (const failure of failures) {
-      console.error(`  ${failure.item.key}: ${failure.error.message}`);
-    }
-    process.exitCode = 1;
-  }
+  reportPending({ failures, queue });
 };
 
 // ── entry point ───────────────────────────────────────────────────────────────

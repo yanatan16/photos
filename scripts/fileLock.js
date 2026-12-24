@@ -1,4 +1,4 @@
-import { readFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { closeSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'fs';
 
 // An empty lock file is one whose owner has not written its ID yet, which takes
 // no time at all. One this old was left by a process that died in between.
@@ -26,15 +26,28 @@ const ignoreMissing = (operation) => {
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-// False if the file is already there.
-const createOwn = (path) => {
+// Creates a file holding this process's ID. False if the file is already there.
+const createOwn = (path, write) => {
+  let file;
   try {
-    writeFileSync(path, String(process.pid), { flag: 'wx' });
-    return true;
+    file = openSync(path, 'wx');
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     return false;
   }
+  // The file is ours from here. Left empty, as by a full disk, it would hold up
+  // every later edit, and nothing else ever removes a takeover file.
+  try {
+    try {
+      write(file, String(process.pid));
+    } finally {
+      closeSync(file);
+    }
+  } catch (error) {
+    unlinkSync(path);
+    throw error;
+  }
+  return true;
 };
 
 // Keeps two programs from doing the same thing at once.
@@ -43,6 +56,7 @@ export const createFileLock = ({
   timeoutMs = 60_000,
   pollMs = 500,
   isAlive = isRunning,
+  write = writeSync,
 }) => async () => {
   const deadline = Date.now() + timeoutMs;
   const takeover = `${path}.takeover`;
@@ -65,7 +79,7 @@ export const createFileLock = ({
   // may remove a dead lock, and it looks again once it owns that file. Nothing
   // else can replace the lock between that look and the removal.
   const removeIfStale = () => {
-    if (!createOwn(takeover)) return false;
+    if (!createOwn(takeover, write)) return false;
     try {
       if (isStale()) remove();
       return true;
@@ -75,7 +89,7 @@ export const createFileLock = ({
   };
 
   for (;;) {
-    if (createOwn(path)) {
+    if (createOwn(path, write)) {
       return () => {
         if (readHolder() === String(process.pid)) remove();
       };

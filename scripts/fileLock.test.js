@@ -118,3 +118,27 @@ test('createExclusive releases after a throw', async (t) => {
   assert.equal(existsSync(path), false);
   assert.equal(await exclusive(async () => 'next'), 'next');
 });
+
+// A full disk: the file gets created, then writing the ID into it fails.
+const fullDisk = () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); };
+
+test('a lock whose ID cannot be written is not left behind', async (t) => {
+  const path = lockFile(t);
+
+  await assert.rejects(createFileLock({ path, write: fullDisk })(), /ENOSPC/);
+
+  assert.equal(existsSync(path), false);
+});
+
+test('a takeover file whose ID cannot be written is not left behind', async (t) => {
+  const path = lockFile(t);
+  writeFileSync(path, '4242');
+  const isAlive = () => false;
+
+  await assert.rejects(createFileLock({ path, isAlive, write: fullDisk })(), /ENOSPC/);
+
+  assert.equal(existsSync(`${path}.takeover`), false);
+  // The next edit, with room on the disk again, gets the lock.
+  await createFileLock({ path, isAlive, timeoutMs: 20 })();
+  assert.equal(readFileSync(path, 'utf8'), String(process.pid));
+});

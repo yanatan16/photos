@@ -81,3 +81,18 @@ test('deletePhoto deletes nothing when the queue cannot be read', async () => {
 
   for (const key of OBJECTS) assert.equal(s3.objects.has(key), true);
 });
+
+test('a cleanup that fails says the files are gone, and deleting again finishes it', async () => {
+  let fails = true;
+  const queue = {
+    load: () => [],
+    remove: async () => { if (fails) throw new Error('ENOSPC'); },
+  };
+  const { run, json } = setup({ queue });
+
+  await assert.rejects(run(), /a\/x\.jpg.*files are deleted.*cleanup is unfinished.*ENOSPC.*Delete it again/s);
+
+  fails = false;
+  await run();
+  assert.deepEqual(json('favorites.json'), ['a/y.jpg']);
+});

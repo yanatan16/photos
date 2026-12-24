@@ -192,6 +192,34 @@ export const publishIfComplete = async ({ listKeys, loadCache, publish = publish
   await publish();
 };
 
+// ── report ────────────────────────────────────────────────────────────────────
+
+// A queue damaged during the run is reported last, so that it cannot hide the
+// failures or keep the album from being published.
+export const reportUpload = async ({ failures, queue, publish }) => {
+  let queueError;
+  try {
+    console.log(`${queue.load().length} original(s) queued — run \`npm run upload:originals\` on fast wifi.`);
+  } catch (error) {
+    queueError = error;
+  }
+
+  if (failures.length > 0) {
+    console.error('\nFailed:');
+    for (const failure of failures) {
+      console.error(`  ${failure.item.key}: ${failure.error.message}`);
+    }
+    process.exitCode = 1;
+  }
+
+  await publish();
+
+  if (queueError) {
+    console.error(`\nError: ${queueError.message}`);
+    process.exitCode = 1;
+  }
+};
+
 // ── selection ─────────────────────────────────────────────────────────────────
 
 // Which candidates S3 does not already have (or has queued locally). `--force`
@@ -321,17 +349,11 @@ const run = async () => {
 
   const exifSaved = await cacheExif(exifFromResults(results));
 
-  console.log(`${queue.load().length} original(s) queued — run \`npm run upload:originals\` on fast wifi.`);
-
-  if (failures.length > 0) {
-    console.error('\nFailed:');
-    for (const failure of failures) {
-      console.error(`  ${failure.item.key}: ${failure.error.message}`);
-    }
-    process.exitCode = 1;
-  }
-
-  await publishAlbum({ failureCount: failures.length, exifSaved });
+  await reportUpload({
+    failures,
+    queue,
+    publish: () => publishAlbum({ failureCount: failures.length, exifSaved }),
+  });
 };
 
 const isEntryPoint = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;

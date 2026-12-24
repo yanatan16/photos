@@ -64,10 +64,17 @@ const processExif = async ({ client, bucketName, photoKeys, force, concurrency, 
     for (const key of Object.keys(batch)) unsaved.delete(key);
   };
 
+  // After one periodic save fails, the rest are left to the final save: each
+  // would run its whole retry cycle, and a stuck lock makes that a long wait.
   let pendingSave = Promise.resolve();
-  // A failed save keeps its entries, for the next one to try again.
+  let saveFailed = false;
   const queueSave = () => {
-    pendingSave = pendingSave.then(saveUnsaved).catch(() => {});
+    pendingSave = pendingSave
+      .then(() => (saveFailed ? undefined : saveUnsaved()))
+      .catch((error) => {
+        saveFailed = true;
+        console.warn(`\nWarning: could not save the cache yet: ${error.message}. Trying again at the end.`);
+      });
   };
 
   const items = toProcess.map(key => ({ id: key, name: key, totalBytes: null }));

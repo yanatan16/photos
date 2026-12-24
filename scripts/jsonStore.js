@@ -58,5 +58,6 @@ export const createJsonStore = (key, fallback, { client, bucketName, lock } = {}
     return next;
   });
 
-  return { load, save, update };
+  // `save` stays private: a write outside `update` would skip the lock.
+  return { load, update };
 };

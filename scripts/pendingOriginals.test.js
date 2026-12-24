@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import {
   addPending, removePending, parsePending, pendingEntriesUnder, createPendingQueue,
 } from './pendingOriginals.js';
@@ -158,3 +158,17 @@ test('createPendingQueue recovers after a write failure instead of poisoning lat
 
   assert.deepEqual(stored(path), [entry('b.jpg')]);
 });
+
+const fail = () => { throw new Error('ENOSPC'); };
+const halfWrite = (file) => { writeFileSync(file, '[{'); fail(); };
+
+for (const [step, broken] of [['write', { write: halfWrite }], ['rename', { rename: fail }]]) {
+  test(`a failed ${step} leaves no temporary file and keeps the queue`, async (t) => {
+    const path = queueFile(t, JSON.stringify([entry('a.jpg')]));
+
+    await assert.rejects(createPendingQueue({ path, ...broken }).add(entry('b.jpg')), /ENOSPC/);
+
+    assert.deepEqual(readdirSync(dirname(path)), ['.pending-originals.json']);
+    assert.deepEqual(stored(path), [entry('a.jpg')]);
+  });
+}

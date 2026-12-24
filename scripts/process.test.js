@@ -175,3 +175,45 @@ for (const force of [false, true]) {
     });
   });
 }
+
+// Twenty-five photos make two periodic saves before the final one. The first
+// `failures` writes of the cache fail; each save makes two attempts.
+const setupFailingSaves = (t, { count, failures }) => {
+  const names = Array.from({ length: count }, (_, i) => `italy/${String(i).padStart(2, '0')}.jpg`);
+  const s3 = createFakeS3(Object.fromEntries(names.flatMap((key) => [
+    [key, 'photo'],
+    [key.replace('/', '/.thumbnails/'), 'photo'],
+    [key.replace('/', '/.web/'), 'photo'],
+  ])));
+  let attempts = 0;
+  const client = {
+    send: async (command) => {
+      if (command.constructor.name === 'PutObjectCommand' && command.input.Key === CACHE_KEY) {
+        attempts += 1;
+        if (attempts <= failures) throw new Error('socket hang up');
+      }
+      return s3.client.send(command);
+    },
+  };
+  const warn = t.mock.method(console, 'warn', () => {});
+  return { ...setup(t, client, { concurrency: 1 }), s3, names, warn, attempts: () => attempts };
+};
+
+test('entries from a failed periodic save are saved at the end', async (t) => {
+  const { run, s3, names } = setupFailingSaves(t, { count: 12, failures: 2 });
+
+  await run();
+
+  assert.deepEqual(Object.keys(JSON.parse(s3.objects.get(CACHE_KEY).toString())).sort(), names);
+});
+
+test('after a periodic save fails, only the final save tries again, with one warning', async (t) => {
+  const { run, calls, warn, attempts } = setupFailingSaves(t, { count: 25, failures: Infinity });
+
+  await assert.rejects(run(), /socket hang up/);
+
+  assert.equal(attempts(), 4);
+  assert.equal(warn.mock.calls.length, 1);
+  assert.match(warn.mock.calls[0].arguments[0], /socket hang up/);
+  assert.equal(calls.publishes, 0);
+});
