@@ -3,6 +3,7 @@ import { createS3Client, getBucketName } from './s3client.js';
 import { parseConcurrencyFlag } from './concurrency.js';
 import { createHookedDisplay } from './progress.js';
 import { assertAlbumSlug } from './keys.js';
+import { warnCdnNotCleared } from './cdn.js';
 import { createPendingQueue } from './pendingOriginals.js';
 import { listAlbumKeys } from './s3list.js';
 import { publishAfterChange } from './publishList.js';
@@ -187,7 +188,8 @@ const run = async () => {
     display.stop();
   }
 
-  const { results, exifSaved, exifError } = outcome;
+  const { results, exifSaved, exifError, cdnError } = outcome;
+  if (cdnError) warnCdnNotCleared(cdnError);
   const failures = results.filter(result => result.error);
   const uploaded = results.length - failures.length;
   console.log(`\n${uploaded}/${results.length} uploaded to ${folder}/`);

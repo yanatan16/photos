@@ -173,8 +173,8 @@ export const createProgressDisplay = ({
 // ── upload hooks ──────────────────────────────────────────────────────────────
 
 // A display driven by the hooks of uploadPhotos and uploadOriginals. It stops
-// as soon as the last item finishes: they go on to clear the CDN, whose
-// warnings a redraw would paint over.
+// as soon as the last item finishes, rather than redrawing while they go on to
+// clear the CDN and save EXIF.
 export const createHookedDisplay = (options) => {
   let display = createProgressDisplay(options);
   let remaining = options.items.length;

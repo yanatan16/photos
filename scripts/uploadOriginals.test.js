@@ -183,3 +183,121 @@ test('replacedKeys picks the uploads that overwrote an object', () => {
 test('replacedKeys ignores existing objects that were not uploaded', () => {
   assert.deepEqual(replacedKeys([], new Set(['a/old.jpg'])), []);
 });
+
+// An album rename re-keys the queue, perhaps from another program.
+test('an entry re-keyed mid-upload keeps its staged copy', async (t) => {
+  const { queue, file, removed, options } = await setUp(t);
+  const localPath = file('staged/1/a.jpg');
+  await queued(queue, 'italy/a.jpg', localPath);
+
+  const { results } = await uploadOriginals({
+    ...options,
+    send: async (client, bucketName, upload, hooks) => {
+      await queue.update(() => [{ localPath, key: 'rome/a.jpg' }]);
+      await uploadToS3(client, bucketName, upload, hooks);
+    },
+  });
+
+  assert.equal(results[0].error, undefined);
+  assert.deepEqual(queue.load(), [{ localPath, key: 'rome/a.jpg' }]);
+  assert.deepEqual(removed, []);
+  assert.equal(existsSync(localPath), true);
+});
+
+test('a rejected upload keeps the queue entry and the staged copy', async (t) => {
+  const { queue, file, removed, options } = await setUp(t);
+  const localPath = file('staged/1/a.jpg');
+  const entry = await queued(queue, 'italy/a.jpg', localPath);
+
+  const { results } = await uploadOriginals({
+    ...options,
+    send: async () => { throw new Error('socket hang up'); },
+  });
+
+  assert.equal(results[0].error.message, 'socket hang up');
+  assert.deepEqual(queue.load(), [entry]);
+  assert.deepEqual(removed, []);
+  assert.equal(existsSync(localPath), true);
+});
+
+test('an upload that cannot be checked keeps the queue entry and the staged copy', async (t) => {
+  const { s3, queue, file, removed, options } = await setUp(t);
+  const localPath = file('staged/1/a.jpg');
+  const entry = await queued(queue, 'italy/a.jpg', localPath);
+  const cause = new Error('socket hang up');
+  s3.failOn('HeadObjectCommand', 'italy/a.jpg', cause);
+
+  const { results } = await uploadOriginals(options);
+
+  assert.equal(results[0].error.message, 'uploaded, but S3 could not be checked: socket hang up');
+  assert.equal(results[0].error.cause, cause);
+  assert.deepEqual(queue.load(), [entry]);
+  assert.deepEqual(removed, []);
+  assert.equal(existsSync(localPath), true);
+});
+
+test('a CDN that cannot be cleared is returned with the results', async (t) => {
+  const { queue, file, options } = await setUp(t, { seed: { 'italy/a.jpg': 'older' } });
+  await queued(queue, 'italy/a.jpg', file('Export/a.jpg'));
+  const before = process.exitCode;
+
+  const { results, cdnError } = await uploadOriginals({
+    ...options,
+    clear: async () => { throw new Error('Throttling'); },
+  });
+
+  assert.equal(cdnError.message, 'Throttling');
+  assert.equal(results[0].error, undefined);
+  assert.equal(process.exitCode, before);
+});
+
+test('missing files are named even if the queue cannot drop them', async (t) => {
+  const { dir, options } = await setUp(t);
+  const entry = { key: 'italy/gone.jpg', localPath: join(dir, 'gone.jpg') };
+  let named;
+
+  await assert.rejects(uploadOriginals({
+    ...options,
+    entries: [entry],
+    queue: { removeEntry: async () => { throw new Error('disk full'); } },
+    hooks: { onPlan: ({ dropped }) => { named = dropped; } },
+  }), /disk full/);
+
+  assert.deepEqual(named, [entry]);
+});
+
+// A command reports its items only once it knows the upload can start.
+test('onUploads follows the listing, and its hooks are used for the items', async (t) => {
+  const { s3, queue, file, options } = await setUp(t);
+  await queued(queue, 'italy/a.jpg', file('Export/a.jpg'));
+  s3.failOn('ListObjectsV2Command', 'italy/', new Error('access denied'));
+  const calls = [];
+  const hooks = {
+    onUploads: (items) => {
+      calls.push(`uploads ${items.length}`);
+      return { onStart: () => calls.push('start'), onFinish: () => calls.push('finish') };
+    },
+  };
+
+  await assert.rejects(uploadOriginals({ ...options, hooks }), /access denied/);
+  assert.deepEqual(calls, []);
+
+  s3.failOn('ListObjectsV2Command', 'italy/', null);
+  await uploadOriginals({ ...options, hooks });
+  assert.deepEqual(calls, ['uploads 1', 'start', 'finish']);
+});
+
+// So that nothing needs a bucket when there is nothing to send to it.
+test('a bucket name given as a function is asked for only when there is something to upload', async (t) => {
+  const { dir, s3, queue, file, options } = await setUp(t);
+  const bucketName = () => { throw new Error('Missing PHOTOS_BUCKET'); };
+  await queued(queue, 'italy/gone.jpg', join(dir, 'gone.jpg'));
+
+  const { dropped } = await uploadOriginals({ ...options, bucketName });
+  assert.equal(dropped.length, 1);
+  assert.deepEqual(queue.load(), []);
+
+  await queued(queue, 'italy/a.jpg', file('Export/a.jpg'));
+  await assert.rejects(uploadOriginals({ ...options, bucketName }), /Missing PHOTOS_BUCKET/);
+  assert.equal(s3.objects.size, 0);
+});

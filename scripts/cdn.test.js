@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { invalidationPaths, clearCdn } from './cdn.js';
+import { invalidationPaths, clearCdn, invalidateCdn, warnCdnNotCleared } from './cdn.js';
 
 const recordingClient = () => {
   const inputs = [];
@@ -81,4 +81,35 @@ test('clearCdn warns when DISTRIBUTION_ID is unset', async (t) => {
   const client = recordingClient();
   assert.match(await failureOf(t, { client, distributionId: '' }), /DISTRIBUTION_ID/);
   assert.equal(client.inputs.length, 0);
+});
+
+// For callers that may not print or mark the process.
+test('invalidateCdn throws, and the warning can be printed later', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const before = process.exitCode;
+  t.after(() => { process.exitCode = before; });
+  const client = { send: async () => { throw new Error('Throttling'); } };
+
+  const error = await invalidateCdn(['a/x 1.jpg'], { client, distributionId: 'DIST' }).then(
+    () => assert.fail('resolved'),
+    (thrown) => thrown,
+  );
+  assert.equal(error.message, 'Throttling');
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(process.exitCode, before);
+
+  warnCdnNotCleared(error);
+  assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]), [
+    '\nWarning: the CDN cache was not cleared: Throttling',
+    'Old copies may be served until they expire. Paths:\n  /a/x%201.jpg',
+  ]);
+  assert.equal(process.exitCode, 1);
+  process.exitCode = before;
+});
+
+test('invalidateCdn throws when DISTRIBUTION_ID is unset', async () => {
+  await assert.rejects(
+    invalidateCdn(['a/x.jpg'], { client: recordingClient(), distributionId: '' }),
+    /DISTRIBUTION_ID/,
+  );
 });

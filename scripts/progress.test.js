@@ -229,7 +229,7 @@ test('a task with no total yet still renders in count mode', () => {
   assert.doesNotMatch(output, /a\.jpg.*%/);
 });
 
-// The CDN is cleared, and may warn, right after the last item finishes.
+// Anything printed after the last item must not be painted over.
 test('createHookedDisplay stops on the last item and does not paint again', () => {
   const writes = [];
   const stream = { isTTY: true, write: (text) => writes.push(text) };

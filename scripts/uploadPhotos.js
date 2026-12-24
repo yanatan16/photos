@@ -4,7 +4,7 @@ import { mapWithConcurrency } from './concurrency.js';
 import { makeThumbnail, makeWebSized } from './derivatives.js';
 import { uploadToS3 } from './upload.js';
 import { thumbnailKey, webKey, logicalPhotoKeys } from './keys.js';
-import { clearCdn } from './cdn.js';
+import { invalidateCdn } from './cdn.js';
 import { listAlbumKeys } from './s3list.js';
 import { withRetry } from './retry.js';
 import { parseExif } from './exif.js';
@@ -99,7 +99,7 @@ const cacheExif = async (exifByKey, updateExif) => {
 
 // `replacedKeys` holds the keys of photos being uploaded over, whose old small
 // copies may still be in the CDN. `exifError` is set only when `exifSaved` is
-// false.
+// false, and `cdnError` only when the CDN could not be cleared.
 export const uploadPhotos = async ({
   client,
   bucketName,
@@ -109,7 +109,7 @@ export const uploadPhotos = async ({
   replacedKeys = new Set(),
   hooks = {},
   send = uploadToS3,
-  clear = clearCdn,
+  clear = invalidateCdn,
   updateExif = updateExifCache,
 }) => {
   const outcomes = await mapWithConcurrency(items, concurrency, async (item) => {
@@ -132,15 +132,22 @@ export const uploadPhotos = async ({
 
   // Failed photos are included because one of their derivatives may have been
   // replaced before the failure.
-  await clear(items
-    .filter(item => replacedKeys.has(item.key))
-    .flatMap(item => [thumbnailKey(item.key), webKey(item.key)]));
+  // A failure here must not lose the results or the EXIF of what did upload.
+  let cdnError;
+  try {
+    await clear(items
+      .filter(item => replacedKeys.has(item.key))
+      .flatMap(item => [thumbnailKey(item.key), webKey(item.key)]));
+  } catch (error) {
+    cdnError = error;
+  }
 
   const saved = await cacheExif(exifFromResults(outcomes), updateExif);
 
   return {
     results: outcomes.map(({ item, error }) => (error ? { item, error } : { item })),
     ...saved,
+    ...(cdnError && { cdnError }),
   };
 };
 

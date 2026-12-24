@@ -85,6 +85,7 @@ export const createPendingQueue = ({
     add: (entry) => update(entries => addPending(entries, entry)),
     remove: (key) => update(entries => removePending(entries, key)),
     // Leaves a newer entry for the same key, queued while this one was uploading.
+    // Resolves to the entries that remain, as `update` does.
     removeEntry: (entry) => update(entries => entries.filter(
       pending => pending.key !== entry.key || pending.localPath !== entry.localPath,
     )),

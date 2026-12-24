@@ -2,6 +2,7 @@ import { pathToFileURL } from 'url';
 import { createS3Client, getBucketName } from './s3client.js';
 import { parseConcurrencyFlag } from './concurrency.js';
 import { createHookedDisplay } from './progress.js';
+import { warnCdnNotCleared } from './cdn.js';
 import { createPendingQueue } from './pendingOriginals.js';
 import { uploadOriginals } from './uploadOriginals.js';
 
@@ -49,24 +50,26 @@ const run = async () => {
 
   let display;
   const hooks = {
-    // The display lists every item from the start, so it cannot be made until
-    // the files have been looked for.
-    onPlan: ({ items, dropped }) => {
+    onPlan: ({ dropped }) => {
       for (const entry of dropped) {
         console.warn(`Dropping ${entry.key} — no longer at ${entry.localPath}`);
       }
-      if (items.length === 0) return;
-
+    },
+    // Not made sooner, so that a failed listing is not reported under a heading
+    // that says the upload has begun.
+    onUploads: (items) => {
       display = createHookedDisplay({ label: `Uploading ${items.length} original(s)`, items });
-      Object.assign(hooks, display.hooks);
+      return display.hooks;
     },
   };
 
   let results;
+  let cdnError;
   try {
-    ({ results } = await uploadOriginals({
+    ({ results, cdnError } = await uploadOriginals({
       client: createS3Client(),
-      bucketName: getBucketName(),
+      // Not looked up unless needed: dropping missing files needs no bucket.
+      bucketName: getBucketName,
       queue,
       entries: pending,
       concurrency: concurrency ?? DEFAULT_CONCURRENCY,
@@ -75,6 +78,7 @@ const run = async () => {
   } finally {
     display?.stop();
   }
+  if (cdnError) warnCdnNotCleared(cdnError);
 
   if (results.length === 0) {
     console.log('Nothing left to upload.');

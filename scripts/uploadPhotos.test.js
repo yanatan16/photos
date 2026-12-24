@@ -292,3 +292,20 @@ test('publishSkipReason holds back when the album could not be checked', () => {
   assert.match(reason, /Could not check/);
   assert.match(reason, /socket hang up/);
 });
+
+test('a CDN that cannot be cleared is returned, and EXIF is still saved', async (t) => {
+  const { options, exif } = await setUp(t, ['a.jpg']);
+  const before = process.exitCode;
+
+  const { results, exifSaved, cdnError } = await uploadPhotos({
+    ...options,
+    replacedKeys: new Set(['italy/a.jpg']),
+    clear: async () => { throw new Error('Throttling'); },
+  });
+
+  assert.equal(cdnError.message, 'Throttling');
+  assert.equal(results[0].error, undefined);
+  assert.equal(exifSaved, true);
+  assert.deepEqual(await exif.load(), { 'italy/a.jpg': {} });
+  assert.equal(process.exitCode, before);
+});
