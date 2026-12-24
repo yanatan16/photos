@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseArgs, exifFromResults, publishSkipReason } from './upload-photos.js';
+import { parseArgs, exifFromResults, publishSkipReason, publishIfComplete } from './upload-photos.js';
 
 // ── parseArgs ─────────────────────────────────────────────────────────────────
 
@@ -106,28 +106,136 @@ test('exifFromResults returns nothing for an empty run', () => {
   assert.deepEqual(exifFromResults([]), {});
 });
 
-// ── publishSkipReason ──────────────────────────────────────────────────────────
+// ── publishSkipReason ─────────────────────────────────────────────────────────
 
-test('publishSkipReason clears a clean run', () => {
-  assert.equal(publishSkipReason({ failureCount: 0, exifSaved: true }), null);
+// An album as the bucket lists it: derivatives only, originals still queued.
+const listed = (...names) => new Set(
+  names.flatMap(name => [`italy/.thumbnails/${name}`, `italy/.web/${name}`]),
+);
+const cached = (...names) => Object.fromEntries(names.map(name => [`italy/${name}`, { iso: 'ISO 400' }]));
+
+const reasonFor = (overrides) => publishSkipReason({
+  failureCount: 0,
+  exifSaved: true,
+  presentKeys: listed('a.jpg', 'b.jpg'),
+  exifCache: cached('a.jpg', 'b.jpg'),
+  ...overrides,
+});
+
+test('publishSkipReason clears an album whose photos all have camera details', () => {
+  assert.equal(reasonFor({}), null);
+});
+
+test('publishSkipReason counts an empty entry as camera details', () => {
+  assert.equal(reasonFor({ exifCache: { 'italy/a.jpg': {}, 'italy/b.jpg': {} } }), null);
+});
+
+// Without EXIF, the album list dates a photo from S3's LastModified, so the
+// album publishes mis-sorted and can take the wrong cover.
+test('publishSkipReason holds back an album with a photo lacking camera details', () => {
+  const reason = reasonFor({ exifCache: cached('a.jpg') });
+
+  assert.match(reason, /1 photo\(s\) in this album lack camera details/);
+  assert.match(reason, /npm run process/);
 });
 
 test('publishSkipReason holds back a run with failed photos', () => {
-  const reason = publishSkipReason({ failureCount: 2, exifSaved: true });
+  const reason = reasonFor({ failureCount: 2 });
 
   assert.match(reason, /2 photo\(s\) failed/);
   assert.match(reason, /Re-run the same command/);
 });
 
-// Without EXIF, the album list dates every photo from S3's LastModified, so
-// the album publishes mis-sorted and can take the wrong cover.
-test('publishSkipReason holds back a run whose EXIF never reached the cache', () => {
-  const reason = publishSkipReason({ failureCount: 0, exifSaved: false });
+test('publishSkipReason mentions failed photos and missing camera details together', () => {
+  const reason = reasonFor({ failureCount: 1, exifSaved: false, exifCache: {} });
 
-  assert.match(reason, /EXIF was not cached/);
+  assert.match(reason, /1 photo\(s\) failed/);
+  assert.match(reason, /2 photo\(s\) in this album lack camera details/);
   assert.match(reason, /npm run process/);
 });
 
-test('publishSkipReason reports failed photos ahead of the EXIF problem', () => {
-  assert.match(publishSkipReason({ failureCount: 1, exifSaved: false }), /failed/);
+// A re-upload leaves the old entry in place, so only the failed save shows that
+// it is out of date.
+test('publishSkipReason holds back a run whose EXIF save failed', () => {
+  assert.match(reasonFor({ exifSaved: false }), /EXIF was not cached/);
+});
+
+test('publishSkipReason holds back when the album could not be checked', () => {
+  const reason = publishSkipReason({ failureCount: 1, checkError: new Error('socket hang up') });
+
+  assert.match(reason, /1 photo\(s\) failed/);
+  assert.match(reason, /Could not check/);
+  assert.match(reason, /socket hang up/);
+});
+
+// ── publishIfComplete ─────────────────────────────────────────────────────────
+
+const attempt = async (t, { presentKeys, loadCache, ...outcome }) => {
+  const before = process.exitCode;
+  t.after(() => { process.exitCode = before; });
+  const error = t.mock.method(console, 'error', () => {});
+  let published = false;
+
+  await publishIfComplete({
+    failureCount: 0,
+    ...outcome,
+    listKeys: async () => presentKeys,
+    loadCache,
+    publish: async () => { published = true; },
+  });
+
+  const result = {
+    published,
+    exitCode: process.exitCode,
+    message: error.mock.calls.map(call => call.arguments[0]).join('\n'),
+  };
+  process.exitCode = before;
+  return result;
+};
+
+// The already-uploaded path has no outcome of its own: the bucket and the cache
+// are all there is to go on.
+test('publishIfComplete publishes an already uploaded album that is complete', async (t) => {
+  const { published, message } = await attempt(t, {
+    presentKeys: listed('a.jpg'),
+    loadCache: async () => cached('a.jpg'),
+  });
+
+  assert.equal(published, true);
+  assert.equal(message, '');
+});
+
+test('publishIfComplete holds back an already uploaded album whose EXIF save had failed', async (t) => {
+  const { published, exitCode, message } = await attempt(t, {
+    presentKeys: listed('a.jpg', 'b.jpg'),
+    loadCache: async () => ({}),
+  });
+
+  assert.equal(published, false);
+  assert.equal(exitCode, 1);
+  assert.match(message, /Not publishing: 2 photo\(s\)/);
+});
+
+// The interrupted run uploaded a.jpg and never cached it; the re-run uploaded
+// and cached only b.jpg.
+test('publishIfComplete holds back a resumed upload missing the earlier EXIF', async (t) => {
+  const { published, message } = await attempt(t, {
+    exifSaved: true,
+    presentKeys: listed('a.jpg', 'b.jpg'),
+    loadCache: async () => cached('b.jpg'),
+  });
+
+  assert.equal(published, false);
+  assert.match(message, /1 photo\(s\) in this album lack camera details/);
+});
+
+test('publishIfComplete does not publish when the cache cannot be read', async (t) => {
+  const { published, exitCode, message } = await attempt(t, {
+    presentKeys: listed('a.jpg'),
+    loadCache: async () => { throw new Error('socket hang up'); },
+  });
+
+  assert.equal(published, false);
+  assert.equal(exitCode, 1);
+  assert.match(message, /Could not check.*socket hang up/s);
 });

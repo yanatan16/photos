@@ -5,7 +5,7 @@ import { mapWithConcurrency, parseConcurrencyFlag } from './concurrency.js';
 import { createProgressDisplay } from './progress.js';
 import { makeThumbnail, makeWebSized } from './derivatives.js';
 import { uploadToS3 } from './upload.js';
-import { thumbnailKey, webKey, assertAlbumSlug } from './keys.js';
+import { thumbnailKey, webKey, logicalPhotoKeys, assertAlbumSlug } from './keys.js';
 import { clearCdn } from './cdn.js';
 import { createPendingQueue } from './pendingOriginals.js';
 import { listAlbumKeys } from './s3list.js';
@@ -140,21 +140,58 @@ const cacheExif = async (exifByKey) => {
 
 // ── publish ───────────────────────────────────────────────────────────────────
 
-// Publishing an incomplete album, or one whose EXIF never reached the cache,
-// puts a visibly wrong album on the site: without EXIF, the album list dates
-// every photo from S3's LastModified, which mis-sorts the album and can hand it
-// the wrong cover. Both are worth holding the publish back for.
-export const publishSkipReason = ({ failureCount, exifSaved }) => {
+// Publishing an incomplete album, or one with photos the EXIF cache does not
+// cover, puts a visibly wrong album on the site: without EXIF, the album list
+// dates a photo from S3's LastModified, which mis-sorts the album and can hand
+// it the wrong cover.
+//
+// The whole album is checked, not just this run's photos: an earlier run that
+// was interrupted, or could not save the cache, leaves photos behind that this
+// run skips.
+export const publishSkipReason = ({ failureCount, exifSaved = true, presentKeys, exifCache, checkError }) => {
+  const reasons = [];
+
   if (failureCount > 0) {
-    return `${failureCount} photo(s) failed.\nRe-run the same command to retry just those.`;
+    reasons.push(`${failureCount} photo(s) failed.\nRe-run the same command to retry just those.`);
   }
 
-  if (!exifSaved) {
-    return 'EXIF was not cached, so the album would publish with upload-time dates.'
-      + '\nRun `npm run process`, then re-run this command.';
+  if (checkError) {
+    reasons.push(`Could not check this album's camera details: ${checkError.message}`
+      + '\nRe-run this command to check again.');
+  } else {
+    // An empty entry counts: it records a photo that has no EXIF to find.
+    const missing = [...logicalPhotoKeys([...presentKeys])]
+      .filter(key => exifCache[key] === undefined).length;
+
+    if (missing > 0) {
+      reasons.push(`${missing} photo(s) in this album lack camera details, so it would publish with upload-time dates.`
+        + '\nRun `npm run process`, which saves them and then publishes.');
+    } else if (!exifSaved) {
+      // Every photo has an entry, but a re-uploaded one may have an old one.
+      reasons.push('EXIF was not cached for this run.\nRe-run this command once S3 is reachable.');
+    }
   }
 
-  return null;
+  return reasons.length > 0 ? reasons.join('\n') : null;
+};
+
+export const publishIfComplete = async ({ listKeys, loadCache, publish = publishAfterChange, ...outcome }) => {
+  let check;
+  try {
+    const [presentKeys, exifCache] = await Promise.all([listKeys(), loadCache()]);
+    check = { presentKeys, exifCache };
+  } catch (checkError) {
+    check = { checkError };
+  }
+
+  const skip = publishSkipReason({ ...outcome, ...check });
+  if (skip) {
+    console.error(`\nNot publishing: ${skip}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  await publish();
 };
 
 // ── selection ─────────────────────────────────────────────────────────────────
@@ -210,6 +247,12 @@ const run = async () => {
   const client = createS3Client();
   const bucketName = getBucketName();
 
+  const publishAlbum = (outcome) => publishIfComplete({
+    ...outcome,
+    listKeys: () => listAlbumKeys(client, bucketName, folder),
+    loadCache: () => loadExifCache(),
+  });
+
   // Built up front — a local file read with no network cost — so selectPending
   // can treat a queued original as accounted-for even though it hasn't hit S3.
   const queue = createPendingQueue();
@@ -221,7 +264,7 @@ const run = async () => {
     // Still publishes: a previous run may have uploaded everything and then
     // failed to publish, and re-running the command should put that right
     // without --force faking new work.
-    await publishAfterChange();
+    await publishAlbum({ failureCount: 0 });
     return;
   }
 
@@ -288,13 +331,7 @@ const run = async () => {
     process.exitCode = 1;
   }
 
-  const skip = publishSkipReason({ failureCount: failures.length, exifSaved });
-  if (skip) {
-    console.error(`\nNot publishing: ${skip}`);
-    return;
-  }
-
-  await publishAfterChange();
+  await publishAlbum({ failureCount: failures.length, exifSaved });
 };
 
 const isEntryPoint = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
