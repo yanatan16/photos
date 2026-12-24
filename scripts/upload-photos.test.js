@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseArgs, exifFromResults, deploySkipReason } from './upload-photos.js';
+import { parseArgs, exifFromResults, publishSkipReason } from './upload-photos.js';
 
 // ── parseArgs ─────────────────────────────────────────────────────────────────
 
@@ -106,28 +106,28 @@ test('exifFromResults returns nothing for an empty run', () => {
   assert.deepEqual(exifFromResults([]), {});
 });
 
-// ── deploySkipReason ──────────────────────────────────────────────────────────
+// ── publishSkipReason ──────────────────────────────────────────────────────────
 
-test('deploySkipReason clears a clean run', () => {
-  assert.equal(deploySkipReason({ failureCount: 0, exifSaved: true }), null);
+test('publishSkipReason clears a clean run', () => {
+  assert.equal(publishSkipReason({ failureCount: 0, exifSaved: true }), null);
 });
 
-test('deploySkipReason holds back a run with failed photos', () => {
-  const reason = deploySkipReason({ failureCount: 2, exifSaved: true });
+test('publishSkipReason holds back a run with failed photos', () => {
+  const reason = publishSkipReason({ failureCount: 2, exifSaved: true });
 
   assert.match(reason, /2 photo\(s\) failed/);
   assert.match(reason, /Re-run the same command/);
 });
 
-// Without EXIF, fetch-photos.js dates every photo from S3's LastModified, so
+// Without EXIF, the album list dates every photo from S3's LastModified, so
 // the album publishes mis-sorted and can take the wrong cover.
-test('deploySkipReason holds back a run whose EXIF never reached the cache', () => {
-  const reason = deploySkipReason({ failureCount: 0, exifSaved: false });
+test('publishSkipReason holds back a run whose EXIF never reached the cache', () => {
+  const reason = publishSkipReason({ failureCount: 0, exifSaved: false });
 
   assert.match(reason, /EXIF was not cached/);
   assert.match(reason, /npm run process/);
 });
 
-test('deploySkipReason reports failed photos ahead of the EXIF problem', () => {
-  assert.match(deploySkipReason({ failureCount: 1, exifSaved: false }), /failed/);
+test('publishSkipReason reports failed photos ahead of the EXIF problem', () => {
+  assert.match(publishSkipReason({ failureCount: 1, exifSaved: false }), /failed/);
 });

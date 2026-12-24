@@ -34,3 +34,6 @@ public/albums.json
 
 # CDK output
 infra/cdk.out
+
+# Held while the album list is being published
+.publish.lock

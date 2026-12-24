@@ -1,6 +1,7 @@
 import { loadLensOverrides, saveLensOverrides } from './lensOverridesStore.js';
 import { setLensOverride } from './lensOverrides.js';
 import { favoriteKey as photoKey } from './favorites.js';
+import { publishAfterChange } from './publishList.js';
 
 const run = async () => {
   const [albumSlug, filename, ...lensParts] = process.argv.slice(2);
@@ -23,6 +24,7 @@ const run = async () => {
   console.log(action === 'set'
     ? `Lens for ${key} set to "${lens}"`
     : `Lens override for ${key} cleared`);
+  await publishAfterChange();
 };
 
 run().catch(err => {

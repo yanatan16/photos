@@ -1,4 +1,5 @@
 import { loadCovers, saveCovers } from './coversStore.js';
+import { publishAfterChange } from './publishList.js';
 
 const run = async () => {
   const [albumSlug, filename] = process.argv.slice(2);
@@ -17,6 +18,7 @@ const run = async () => {
   } else {
     console.log(`Cover for "${albumSlug}" set to "${filename}"`);
   }
+  await publishAfterChange();
 };
 
 run().catch(err => {

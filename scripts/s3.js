@@ -5,6 +5,7 @@ import { createPendingQueue, pendingEntriesUnder } from './pendingOriginals.js';
 import { listAllObjects } from './s3list.js';
 import { assertAlbumSlug } from './keys.js';
 import { clearCdn } from './cdn.js';
+import { publishAfterChange } from './publishList.js';
 import { pathToFileURL } from 'url';
 
 // ── subcommands ───────────────────────────────────────────────────────────────
@@ -129,6 +130,9 @@ const run = async () => {
   const bucketName = getBucketName();
 
   await handler(client, bucketName, args);
+
+  // Here rather than in mv and rm, so that they stay about the bucket alone.
+  if (handler !== ls) await publishAfterChange();
 };
 
 const isEntryPoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

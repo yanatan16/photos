@@ -1,5 +1,6 @@
 import { loadFavorites, saveFavorites } from './favoritesStore.js';
 import { toggleFavorite, favoriteKey } from './favorites.js';
+import { publishAfterChange } from './publishList.js';
 
 const run = async () => {
   const [albumSlug, filename] = process.argv.slice(2);
@@ -16,6 +17,7 @@ const run = async () => {
   console.log(action === 'added'
     ? `Added ${key} to favorites`
     : `Removed ${key} from favorites`);
+  await publishAfterChange();
 };
 
 run().catch(err => {

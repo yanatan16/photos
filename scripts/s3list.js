@@ -1,7 +1,7 @@
 import { ListObjectsV2Command } from '@aws-sdk/client-s3';
 
 // One paginated sweep of the bucket. `prefix` is optional: omit it to list
-// everything (fetch-photos, process), pass `album/` to list one album. An
+// everything (publishList, process), pass `album/` to list one album. An
 // empty string is normalised to `undefined` — `s3 ls` with no argument passes
 // one, and S3 should see no Prefix at all rather than an empty one.
 export const listAllObjects = async (client, bucketName, prefix) => {

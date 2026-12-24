@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseObjects, albumSummary } from './fetch-photos.js';
+import { parseObjects, albumSummary, buildAlbumList } from './albumList.js';
 
 const PUBLIC = 'https://cdn.test';
 
@@ -121,4 +121,34 @@ test('albumSummary keeps only what the blog homepage renders', () => {
     count: 2,
     cover: `${PUBLIC}/2026-italy/a.jpg`,
   }]);
+});
+
+// The list is published into the same bucket as the photos, so the next build
+// sees its own output.
+test('parseObjects does not turn the published list into an album', () => {
+  const albums = parse([
+    object('2026-italy/a.jpg'),
+    object('data/photos.json'),
+    object('albums.json'),
+  ]);
+
+  assert.deepEqual(albums.map(album => album.id), ['2026-italy']);
+});
+
+test('buildAlbumList applies covers, EXIF, lens overrides and favorites', () => {
+  const { albums, favorites } = buildAlbumList(
+    [object('2026-italy/a.jpg'), object('2026-italy/b.jpg')],
+    PUBLIC,
+    {
+      exifCache: { '2026-italy/a.jpg': { camera: 'X-T5' } },
+      albumCovers: { '2026-italy': 'b.jpg' },
+      favoriteKeys: ['2026-italy/b.jpg'],
+      lensOverrides: { '2026-italy/b.jpg': 'Helios 44-2' },
+    },
+  );
+
+  assert.equal(albums[0].cover, `${PUBLIC}/2026-italy/b.jpg`);
+  assert.equal(albums[0].photos[0].camera, 'X-T5');
+  assert.deepEqual(favorites.map(photo => photo.filename), ['b.jpg']);
+  assert.equal(favorites[0].lens, 'Helios 44-2');
 });

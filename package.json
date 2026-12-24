@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "test": "node --test \"scripts/**/*.test.js\" \"src/**/*.test.js\"",
-    "build:photos": "node scripts/fetch-photos.js",
+    "build:photos": "node scripts/publish.js --local",
     "copy-images": "node scripts/copy-images.js",
     "process": "node scripts/process.js",
     "set-cover": "node scripts/set-cover.js",
@@ -17,10 +17,8 @@
     "upload:originals": "node scripts/upload-originals.js",
     "publish": "node scripts/publish.js",
     "build:site": "vite build",
-    "build": "npm run build:photos && npm run build:site",
-    "preview": "vite preview",
-    "predeploy": "npm run build",
-    "deploy": "gh-pages -d dist"
+    "build": "npm run build:site",
+    "preview": "vite preview"
   },
   "dependencies": {
     "exifr": "^7.1.3",
@@ -38,7 +36,6 @@
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
     "dotenv": "^16.4.7",
-    "gh-pages": "^6.2.0",
     "vite": "^6.0.5",
     "wrangler": "^4.73.0"
   }

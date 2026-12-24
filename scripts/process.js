@@ -8,6 +8,7 @@ import { thumbnailKey, webKey, logicalPhotoKeys } from './keys.js';
 import { makeThumbnail, makeWebSized } from './derivatives.js';
 import { parseExif } from './exif.js';
 import { loadExifCache, saveExifCache } from './exifStore.js';
+import { publishAfterChange } from './publishList.js';
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -212,6 +213,7 @@ const run = async () => {
     concurrency ?? EXIF_CONCURRENCY, exifSourceKey,
   );
   await processImages(client, bucketName, photoKeys, objects, concurrency ?? IMAGE_CONCURRENCY);
+  await publishAfterChange();
 
   console.log('\nAll done!');
 };

@@ -12,7 +12,7 @@ import { listAlbumKeys } from './s3list.js';
 import { withRetry } from './retry.js';
 import { parseExif } from './exif.js';
 import { loadExifCache, saveExifCache } from './exifStore.js';
-import { triggerDeploy, WORKFLOW_FILE } from './deploy.js';
+import { publishAfterChange } from './publishList.js';
 import {
   expandPaths,
   partitionCandidates,
@@ -138,13 +138,13 @@ const cacheExif = async (exifByKey) => {
   }
 };
 
-// ── deploy ────────────────────────────────────────────────────────────────────
+// ── publish ───────────────────────────────────────────────────────────────────
 
 // Publishing an incomplete album, or one whose EXIF never reached the cache,
-// puts a visibly wrong album on the site: without EXIF, fetch-photos.js dates
+// puts a visibly wrong album on the site: without EXIF, the album list dates
 // every photo from S3's LastModified, which mis-sorts the album and can hand it
-// the wrong cover. Both are worth holding the deploy back for.
-export const deploySkipReason = ({ failureCount, exifSaved }) => {
+// the wrong cover. Both are worth holding the publish back for.
+export const publishSkipReason = ({ failureCount, exifSaved }) => {
   if (failureCount > 0) {
     return `${failureCount} photo(s) failed.\nRe-run the same command to retry just those.`;
   }
@@ -155,16 +155,6 @@ export const deploySkipReason = ({ failureCount, exifSaved }) => {
   }
 
   return null;
-};
-
-const deploy = async () => {
-  try {
-    console.log(`\nTriggering ${WORKFLOW_FILE}...`);
-    console.log(`  ${await triggerDeploy()}`);
-  } catch (error) {
-    console.error(`\nDeploy not triggered: ${error.message}`);
-    process.exitCode = 1;
-  }
 };
 
 // ── selection ─────────────────────────────────────────────────────────────────
@@ -188,7 +178,9 @@ const selectPending = async (client, bucketName, folder, candidates, queuedKeys,
 // ── main ──────────────────────────────────────────────────────────────────────
 
 const run = async () => {
-  const { folder, paths, concurrency, force, deploy: shouldDeploy } = parseArgs(process.argv.slice(2));
+  const { folder, paths, concurrency, force, deploy } = parseArgs(process.argv.slice(2));
+  // Still accepted so that old habits and shell history keep working.
+  if (deploy) console.log('--deploy is no longer needed: uploads publish on their own.');
 
   assertAlbumSlug(folder);
 
@@ -208,7 +200,7 @@ const run = async () => {
   assertNoKeyCollisions(candidates);
   console.log(`${candidates.length} photo(s) found.`);
 
-  // No deploy here: the paths matched nothing at all, which is a typo far more
+  // No publish here: the paths matched nothing at all, which is a typo far more
   // often than it is an instruction to publish.
   if (candidates.length === 0) {
     console.log('No photos found.');
@@ -226,10 +218,10 @@ const run = async () => {
   const pending = await selectPending(client, bucketName, folder, candidates, queuedKeys, force);
   if (pending.length === 0) {
     console.log('Everything is already uploaded.');
-    // Still deploys: asking for one explicitly and getting nothing because a
-    // previous run already did the uploading is the case where you most want
-    // to re-publish without --force faking new work.
-    if (shouldDeploy) await deploy();
+    // Still publishes: a previous run may have uploaded everything and then
+    // failed to publish, and re-running the command should put that right
+    // without --force faking new work.
+    await publishAfterChange();
     return;
   }
 
@@ -296,15 +288,13 @@ const run = async () => {
     process.exitCode = 1;
   }
 
-  if (!shouldDeploy) return;
-
-  const skip = deploySkipReason({ failureCount: failures.length, exifSaved });
+  const skip = publishSkipReason({ failureCount: failures.length, exifSaved });
   if (skip) {
-    console.error(`\nSkipping --deploy: ${skip}`);
+    console.error(`\nNot publishing: ${skip}`);
     return;
   }
 
-  await deploy();
+  await publishAfterChange();
 };
 
 const isEntryPoint = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
