@@ -89,8 +89,8 @@ Each stage is usable on its own and gets its own build plan:
 
 ### AWS account and region
 
-A separate personal AWS account **(call; raised with Jon, no objection)**.
-Creating it and signing in are Jon's steps. Region `us-west-2`, with the
+The "Personal" AWS account, separate from Freestone's but in the same organization
+and SSO login, through the `personal` profile. Jon chose this; it exists. Region `us-west-2`, with the
 CloudFront certificate in `us-east-1`. On Jon's laptop the `default` AWS profile
 is the Freestone account, so CDK, the admin and every script must use a dedicated
 profile and check the account ID against configured `AWS_ACCOUNT_ID` before
@@ -272,11 +272,11 @@ account and `main` accordingly.
 
 ### Moving over (stage 1)
 
-1. Jon creates the account; bootstrap CDK; run the one-time setup.
+1. Bootstrap CDK, run the one-time setup, deploy from the laptop, and make the first
+   full copy of the photos before any freeze.
 2. Freeze public uploads and publishing, ideally for less than a day **(call)**.
-   Disable the Pages workflow before merging, since `base: '/'` would break the
-   current address; its last build stays live. Merge, which deploys to the
-   CloudFront address. Copy R2 to S3 with a re-runnable script and verify counts
+   Merge, which replaces the Pages workflow and deploys to the CloudFront address;
+   the last Pages build stays live. Copy what changed from R2 to S3 with a re-runnable script and verify counts
    and sizes.
 3. Compare the generated `photos.json` from both sources: identical apart from host.
 4. Test public pages there.
