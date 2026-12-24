@@ -40,7 +40,8 @@ const byKey = (objects) => new Map(
 );
 
 // What still differs between two listings. All empty means every key and size
-// matches.
+// matches. `reserved` is what the source has under names only S3 may use: it is
+// not copied, so it must not pass unnoticed.
 export const compareListings = (source, dest) => {
   const sources = byKey(source);
   const dests = byKey(dest);
@@ -51,7 +52,19 @@ export const compareListings = (source, dest) => {
       .filter(({ Key, Size }) => dests.has(Key) && dests.get(Key).Size !== Size)
       .map(({ Key }) => Key),
     extra: [...dests.keys()].filter(key => !sources.has(key)),
+    reserved: source.map(({ Key }) => Key).filter(isS3Owned),
   };
+};
+
+// Source keys replaced or removed between two listings of it. Sizes alone would
+// miss a photo replaced by one of the same size after it was copied.
+export const changedKeys = (before, after) => {
+  const now = byKey(after);
+
+  return [...byKey(before).values()].filter(({ Key, ETag, LastModified }) => {
+    const current = now.get(Key);
+    return !current || current.ETag !== ETag || Number(current.LastModified) !== Number(LastModified);
+  }).map(({ Key }) => Key);
 };
 
 export const planCopy = (source, dest) => {

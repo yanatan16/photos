@@ -23,7 +23,7 @@ const fakeBucket = (initial = {}, { modified = EARLY, truncate = {}, failPut = [
     switch (name) {
       case 'ListObjectsV2':
         return {
-          Contents: [...objects].map(([Key, o]) => ({ Key, Size: o.body.length, LastModified: o.modified })),
+          Contents: [...objects].map(([Key, o]) => ({ Key, Size: o.body.length, LastModified: o.modified, ETag: o.etag })),
         };
       case 'HeadObject':
         return { ContentType: objects.get(input.Key).type };
@@ -90,6 +90,8 @@ const run = async (source, dest, options = {}) => {
 };
 
 const bodyOf = (bucket, key) => bucket.objects.get(key)?.body.toString();
+// What a "yes" to deleting them has to be informed by.
+const NOT_IN_R2 = /not in R2[\s\S]*deleted from R2[\s\S]*written to S3 from this branch[\s\S]*not saved anywhere else in the cloud/;
 const count = (bucket, name) => bucket.commands.filter(c => c.name === name).length;
 
 test('copies every object with its content type and verifies', async () => {
@@ -184,6 +186,7 @@ test('without --prune, extras are reported and the run fails', async () => {
   assert.equal(ok, false);
   assert.equal(dest.objects.has('italy/gone.jpg'), true);
   assert.match(output, /italy\/gone\.jpg/);
+  assert.match(output, NOT_IN_R2);
   assert.match(output, /npm run migrate:copy -- --prune/);
 });
 
@@ -197,6 +200,7 @@ test('--prune lists what it would delete and deletes after "yes"', async () => {
     log: (line) => { shown = `${shown ?? ''}${line}\n`; },
     confirm: async () => {
       assert.match(shown, /italy\/gone 1\.jpg/);
+      assert.match(shown, NOT_IN_R2);
       return 'yes';
     },
   });
@@ -261,4 +265,69 @@ test('a successful copy ends by reminding to publish; a failed one does not', as
 
   const bad = await run(fakeBucket({ 'italy/a.jpg': 'photo' }), fakeBucket({ 'italy/gone.jpg': 'x' }));
   assert.doesNotMatch(bad.output, /npm run publish/);
+});
+
+// Runs `change` on the source just after the first time it is read.
+const changeDuringCopy = (source, change) => {
+  const { send } = source;
+  let changed = false;
+  source.send = async (command) => {
+    const response = await send(command);
+    if (command.constructor.name === 'GetObjectCommand' && !changed) {
+      changed = true;
+      change(source.objects);
+    }
+    return response;
+  };
+};
+
+test('fails when a photo is replaced in R2 during the run, even at the same size', async () => {
+  const source = fakeBucket({ 'italy/a.jpg': 'photo', 'italy/b.jpg': 'other' });
+  changeDuringCopy(source, (objects) => { objects.get('italy/a.jpg').etag = '"new"'; });
+
+  const { ok, output } = await run(source, fakeBucket());
+
+  assert.equal(ok, false);
+  assert.match(output, /1 object\(s\) changed in R2[^\n]*\n  italy\/a\.jpg\n[\s\S]*Run `npm run migrate:copy` again/);
+  assert.doesNotMatch(output, /Verified/);
+});
+
+test('names a photo that disappeared from R2 during the run', async () => {
+  const source = fakeBucket({ 'italy/a.jpg': 'photo', 'italy/b.jpg': 'other' });
+  changeDuringCopy(source, (objects) => objects.delete('italy/a.jpg'));
+
+  const { ok, output } = await run(source, fakeBucket());
+
+  assert.equal(ok, false);
+  assert.match(output, /changed in R2[^\n]*\n  italy\/a\.jpg/);
+});
+
+test('R2 objects under names only S3 may use fail the run and are not copied', async () => {
+  const source = fakeBucket({ 'italy/a.jpg': 'photo', 'data/a.jpg': 'x', 'albums.json': 'y' });
+  const dest = fakeBucket({ 'data/a.jpg': 'x', 'albums.json': 'y' });
+
+  const { ok, output } = await run(source, dest);
+
+  assert.equal(ok, false);
+  assert.match(output, /2 object\(s\) in R2[^\n]*not copied[^\n]*\n  data\/a\.jpg\n  albums\.json/);
+  assert.doesNotMatch(output, /Verified/);
+  assert.deepEqual(dest.commands.filter(c => c.name === 'PutObject').map(c => c.key), ['italy/a.jpg']);
+});
+
+test('copy failures are shown before the prune prompt, and again at the end', async () => {
+  const source = fakeBucket({ 'italy/a.jpg': 'photo' });
+  const dest = fakeBucket({ 'italy/gone.jpg': 'x' }, { failPut: ['italy/a.jpg'] });
+  const FAILED = /italy\/a\.jpg: access denied/g;
+  const lines = [];
+  let shown;
+
+  const { ok } = await run(source, dest, {
+    prune: true,
+    log: (line) => lines.push(line),
+    confirm: async () => { shown = lines.join('\n'); return 'no'; },
+  });
+
+  assert.equal(ok, false);
+  assert.equal(shown.match(FAILED)?.length, 1);
+  assert.equal(lines.join('\n').match(FAILED)?.length, 2);
 });

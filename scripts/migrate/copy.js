@@ -3,7 +3,7 @@
 // after cutover.
 //
 //   npm run migrate:copy
-//   npm run migrate:copy -- --prune   # also delete from S3 what R2 no longer has
+//   npm run migrate:copy -- --prune   # also delete from S3 what R2 does not have
 
 import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { createInterface } from 'readline/promises';
@@ -16,7 +16,7 @@ import { uploadToS3, contentTypeFor } from '../upload.js';
 import { listAllObjects } from '../s3list.js';
 import { withRetry } from '../retry.js';
 import { createR2Client, getR2BucketName } from './r2client.js';
-import { assertBeforeCutover, compareListings, planCopy } from './plan.js';
+import { assertBeforeCutover, changedKeys, compareListings, planCopy } from './plan.js';
 
 const DEFAULT_CONCURRENCY = 6;
 const PRUNE_COMMAND = 'npm run migrate:copy -- --prune';
@@ -99,7 +99,25 @@ const copyAll = async ({ source, dest, objects, concurrency, stream, retry }) =>
   }
 };
 
+// ── reporting ─────────────────────────────────────────────────────────────────
+
+const report = (log, title, keys) => {
+  if (keys.length === 0) return;
+  log(`\n${keys.length} object(s) ${title}:`);
+  keys.forEach(key => log(`  ${key}`));
+};
+
+const reportFailures = (log, failures) => {
+  if (failures.length === 0) return;
+  log(`\nFailed to copy ${failures.length} object(s):`);
+  failures.forEach(({ item, error }) => log(`  ${item.Key}: ${error.message}`));
+};
+
 // ── pruning ───────────────────────────────────────────────────────────────────
+
+// Until cutover this branch's commands write to S3 only, so an extra object may
+// be the sole copy of something rather than a leftover.
+const WHY_EXTRA = 'Each was either deleted from R2, or written to S3 from this branch and not saved anywhere else in the cloud.';
 
 const askToDelete = async () => {
   const prompt = createInterface({ input: process.stdin, output: process.stdout });
@@ -111,10 +129,8 @@ const askToDelete = async () => {
 };
 
 const prune = async ({ dest, keys, concurrency, confirm, log }) => {
-  if (keys.length === 0) return;
-
-  log(`\n${keys.length} object(s) in S3 that R2 does not have:`);
-  keys.forEach(key => log(`  ${key}`));
+  report(log, 'in S3 are not in R2', keys);
+  log(WHY_EXTRA);
 
   if ((await confirm()).trim() !== 'yes') {
     log('Nothing deleted.');
@@ -145,12 +161,6 @@ const listBoth = async (source, dest) => {
   return { sources, dests };
 };
 
-const report = (log, title, keys) => {
-  if (keys.length === 0) return;
-  log(`\n${keys.length} object(s) ${title}:`);
-  keys.forEach(key => log(`  ${key}`));
-};
-
 // Returns whether S3 ended up matching R2.
 export const migrate = async ({
   source,
@@ -177,24 +187,30 @@ export const migrate = async ({
   if (shouldPrune) {
     // Listed again, because the copy can take long enough for R2 to change.
     const { sources, dests } = await listBoth(source, dest);
-    await prune({ dest, keys: planCopy(sources, dests).extra, concurrency, confirm, log });
+    const keys = planCopy(sources, dests).extra;
+    if (keys.length > 0) {
+      // Now as well as at the end: they bear on whether to delete anything.
+      reportFailures(log, failures);
+      await prune({ dest, keys, concurrency, confirm, log });
+    }
   }
 
   const after = await listBoth(source, dest);
-  const { missing, differing, extra } = compareListings(after.sources, after.dests);
+  const { missing, differing, extra, reserved } = compareListings(after.sources, after.dests);
+  const changed = changedKeys(before.sources, after.sources);
 
-  if (failures.length > 0) {
-    log(`\nFailed to copy ${failures.length} object(s):`);
-    failures.forEach(({ item, error }) => log(`  ${item.Key}: ${error.message}`));
-  }
+  reportFailures(log, failures);
   report(log, 'missing from S3', missing);
   report(log, 'with a different size in S3', differing);
-  report(log, 'extra in S3 (deleted from R2)', extra);
+  report(log, 'changed in R2 during this run, so S3 may have the old version', changed);
+  report(log, 'in R2 use a name reserved for the album list, and were not copied', reserved);
+  report(log, 'in S3 are not in R2', extra);
+  if (extra.length > 0) log(WHY_EXTRA);
 
-  if (missing.length + differing.length > 0) log('\nRun `npm run migrate:copy` again to resume.');
+  if (missing.length + differing.length + changed.length > 0) log('\nRun `npm run migrate:copy` again to resume.');
   if (extra.length > 0) log(`\nTo delete the extra objects, run \`${PRUNE_COMMAND}\`.`);
 
-  const ok = failures.length + missing.length + differing.length + extra.length === 0;
+  const ok = [failures, missing, differing, changed, reserved, extra].every(list => list.length === 0);
   log(ok
     ? `\nVerified: ${after.sources.length} object(s) in R2 are all in S3 with matching sizes.`
     : '\nS3 does not match R2.');

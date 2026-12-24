@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planCopy, compareListings, assertBeforeCutover } from './plan.js';
+import { planCopy, compareListings, changedKeys, assertBeforeCutover } from './plan.js';
 
 const EARLY = new Date('2026-01-01T00:00:00Z');
 const LATE = new Date('2026-06-01T00:00:00Z');
@@ -60,7 +60,26 @@ test('compareListings reports missing, resized and extra keys', () => {
     missing: ['italy/a.jpg'],
     differing: ['italy/b.jpg'],
     extra: ['italy/c.jpg'],
+    reserved: [],
   });
+});
+
+test('compareListings reports source keys that only S3 may have', () => {
+  const both = [object('italy/a.jpg'), object('data/photos.json'), object('albums.json')];
+  assert.deepEqual(compareListings(both, both).reserved, ['data/photos.json', 'albums.json']);
+  assert.deepEqual(compareListings([object('italy/a.jpg')], both).reserved, []);
+});
+
+test('changedKeys finds what was replaced or removed between two listings', () => {
+  const before = ['same', 'etag', 'date', 'gone'].map(name => ({ ...object(`italy/${name}.jpg`), ETag: '"1"' }));
+  const after = [
+    { ...before[0], LastModified: new Date(EARLY) },
+    { ...before[1], ETag: '"2"' },
+    { ...before[2], LastModified: LATE },
+    // Not a change to anything copied: it is reported as missing from S3.
+    object('italy/new.jpg'),
+  ];
+  assert.deepEqual(changedKeys(before, after), ['italy/etag.jpg', 'italy/date.jpg', 'italy/gone.jpg']);
 });
 
 test('assertBeforeCutover allows the CloudFront address', () => {
