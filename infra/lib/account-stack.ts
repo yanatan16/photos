@@ -14,7 +14,9 @@ export interface AccountStackProps extends cdk.StackProps {
 
 /**
  * What CI needs before it can deploy anything, plus the budget alert. Deployed by
- * hand and never by CI, so CI cannot widen its own permissions through it.
+ * hand: CI does not deploy this stack. That does not limit CI, though. The CDK
+ * bootstrap roles it can reach deploy with administrator rights, so a push to
+ * `main` is effectively admin of the account.
  */
 export class AccountStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: AccountStackProps) {

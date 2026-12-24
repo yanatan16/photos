@@ -22,7 +22,10 @@ npm run preview          # Preview the production build locally
 ```
 
 `npm run migrate:copy` and `migrate:compare` copy the old Cloudflare R2 bucket to
-S3 and go away with R2.
+S3 and go away with R2. From the first copy until cutover, nothing here that
+writes to S3 may be run except `migrate:copy` and `publish` (README, "Copying the
+photos from R2"). `PHOTOS_PUBLIC_URL` is the CloudFront address until cutover, then
+`https://photos.joneisen.me`; every publish prints the host it used.
 
 Note it is `npm run publish`: bare `npm publish` is npm's registry command, not
 this script.
@@ -32,8 +35,8 @@ this script.
 Photos and the album list are live data in S3. `upload`, `process`, `favorite`,
 `set-cover`, `set-lens`, `s3 mv`/`rm` and the dev buttons publish the list
 themselves, then ask the blog to sync through `gh` (a failure only warns).
-`upload` does not publish if a photo failed or the album lacks EXIF. GitHub
-Actions runs for code changes only.
+`upload` does not publish if a photo failed or the album lacks EXIF, and
+`process` does not if any photo failed. GitHub Actions runs for code changes only.
 
 ### Passing flags
 
@@ -100,7 +103,8 @@ showing a loading state and then a retry button on failure. Hash routes:
 `scripts/publish-site.sh` and `scripts/smoke-test.js`. The two AWS jobs assume
 separate roles through OIDC that trust only `main`; neither job may set
 `environment:`. The `PhotosAccount` stack (roles, budget alert) is only deployed
-by hand. The repo and its Actions logs are public: no account IDs, emails,
+by hand, but a push to `main` is still effectively account admin, through the CDK
+bootstrap roles. The repo and its Actions logs are public: no account IDs, emails,
 bucket names or distribution IDs in commits.
 
 ## Data Shape
@@ -146,7 +150,9 @@ the album list is built from. Two writers fill it:
   single JSON object would drop each other's entries.
 - **`process.js`** backfills anything missing by range-reading the first 128KB
   from S3, preferring the original and falling back to the `.web/` derivative
-  (which is why `makeWebSized` keeps metadata and `makeThumbnail` does not).
+  (which is why `makeWebSized` keeps metadata and `makeThumbnail` does not). If
+  any photo fails it exits 1 without publishing. `--force` redoes every photo,
+  but one that fails keeps its old entry.
 
 A photo with no readable EXIF caches `{}` on purpose — that is the answer, so
 `process.js` stops re-fetching it forever. `loadExifCache` throws on any read

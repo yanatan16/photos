@@ -47,7 +47,7 @@ favorite, cover and delete buttons in the photo viewer change the live site.
 | `AWS_REGION` | `us-west-2` |
 | `AWS_ACCOUNT_ID` | The account that holds the site. Scripts and CDK refuse any other |
 | `PHOTOS_BUCKET` | The photos bucket (`PhotosBucketName` output) |
-| `PHOTOS_PUBLIC_URL` | Where photos are served from, used in the album list and by `npm run dev` |
+| `PHOTOS_PUBLIC_URL` | Where photos are served from, used in the album list and by `npm run dev`. The `https://….cloudfront.net` address until cutover, then `https://photos.joneisen.me` |
 | `DISTRIBUTION_ID` | The CloudFront distribution (`DistributionId` output) |
 | `CERTIFICATE_ARN` | CDK only: the certificate in `us-east-1` |
 | `ALERT_EMAIL` | CDK only: who gets the budget alert |
@@ -126,8 +126,9 @@ node scripts/smoke-test.js https://<distribution domain>
 4. Set `AWS_ACCOUNT_ID`, `CERTIFICATE_ARN` and `ALERT_EMAIL` in `.env`
 5. `npx cdk deploy PhotosAccount PhotosSite --profile personal`. `PhotosAccount`
    holds the GitHub roles and a $10 monthly budget alert; CI never deploys it.
-6. Put the `PhotosSite` outputs into `.env` (`PHOTOS_BUCKET`, `DISTRIBUTION_ID`)
-   and GitHub
+6. Put the `PhotosSite` outputs into `.env`: `PHOTOS_BUCKET`, `DISTRIBUTION_ID`,
+   and `PHOTOS_PUBLIC_URL`, which for now is `https://` + the
+   `DistributionDomain` output, not the old R2 address
 7. In GitHub (Settings → Secrets and variables → Actions), add:
 
    | Kind | Name | Value |
@@ -139,9 +140,35 @@ node scripts/smoke-test.js https://<distribution domain>
    | Variable | `SITE_URL` | `https://` + the `DistributionDomain` output |
 
    The first two are secrets because the repository's Actions logs are public.
-8. Add photos and `npm run publish`. The deploy's smoke test fails until the
-   site has an album.
-9. Point `photos.joneisen.me` at the distribution domain (DNS only, not proxied)
+8. Copy the photos from R2 and publish, as below. The deploy's smoke test fails
+   until the site has an album.
+9. Cut over: point `photos.joneisen.me` at the distribution domain (DNS only, not
+   proxied), set `PHOTOS_PUBLIC_URL` to `https://photos.joneisen.me` in `.env`,
+   and run `npm run publish`. It prints the host the list now names.
+
+### Copying the photos from R2
+
+Set `PHOTOS_PUBLIC_URL` to the `https://….cloudfront.net` address before the first
+copy. `migrate:copy` refuses to run without it, and after cutover.
+
+```bash
+npm run migrate:copy               # R2 → S3, then checks that they match
+npm run migrate:copy -- --prune    # only if it lists extras: offers to delete them from S3
+npm run publish                    # after every copy
+npm run migrate:compare            # the album list from each side
+```
+
+**From the first `migrate:copy` until `PHOTOS_PUBLIC_URL` is
+`https://photos.joneisen.me`, do not change photos from this code.** That means no
+upload, `favorite`, `set-cover`, `set-lens`, `process`, `s3 mv` or `s3 rm`, and
+none of the buttons in `npm run dev`. They write to S3 while the live site still
+reads R2: every copy overwrites the favorites, covers, lens and camera details in
+S3, and `--prune` offers to delete the photos that are not in R2.
+
+Until then, add photos only from a checkout of the old `main`. Before the final
+copy, run `npm run upload:originals` in that checkout so that waiting originals
+reach R2. The list of waiting originals (`.pending-originals.json`) belongs to the
+checkout that uploaded the photos.
 
 ## Project structure
 
