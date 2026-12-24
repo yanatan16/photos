@@ -31,9 +31,13 @@ dist-ssr
 src/data/photos.json
 public/albums.json
 .pending-originals.json
+.pending-originals.json.*.tmp
 
 # CDK output
 infra/cdk.out
 
-# Held while the album list is being published
-.publish.lock
+# Held while the album list is being published, and while the stored JSON files
+# or the queue of originals are being edited
+.publish.lock*
+.edit.lock*
+.pending-originals.lock*

@@ -30,8 +30,17 @@ const ls = async (client, bucketName, [prefix = '']) => {
 // can change or remove underneath it. Remapping the queue is out of scope —
 // this only surfaces a warning so a human can re-check the manifest before
 // draining it and writing an original back under a now-stale key.
-const warnIfPending = (key, verb) => {
-  const stale = pendingEntriesUnder(createPendingQueue().load(), key);
+const warnIfPending = (queue, key, verb) => {
+  let entries;
+  try {
+    entries = queue.load();
+  } catch (error) {
+    // The bucket has changed by now, so the publish still has to happen.
+    console.warn(`\nWarning: could not check for pending originals. ${error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+  const stale = pendingEntriesUnder(entries, key);
   if (stale.length === 0) return;
 
   console.warn(`\nWarning: ${stale.length} pending original(s) still reference "${key}" after this ${verb}:`);
@@ -50,7 +59,7 @@ const warnIfPartial = (changed, verb) => {
 const copySource = (bucketName, key) =>
   `${bucketName}/${key.split('/').map(encodeURIComponent).join('/')}`;
 
-export const mv = async (client, bucketName, [src, dest], clear = clearCdn) => {
+export const mv = async (client, bucketName, [src, dest], clear = clearCdn, queue = createPendingQueue()) => {
   if (!src || !dest) throw new Error('Usage: s3 mv <source> <dest>');
   assertAlbumSlug(dest);
 
@@ -91,10 +100,10 @@ export const mv = async (client, bucketName, [src, dest], clear = clearCdn) => {
     await clear(changed);
   }
 
-  warnIfPending(src, 'mv');
+  warnIfPending(queue, src, 'mv');
 };
 
-export const rm = async (client, bucketName, [key], clear = clearCdn) => {
+export const rm = async (client, bucketName, [key], clear = clearCdn, queue = createPendingQueue()) => {
   if (!key) throw new Error('Usage: s3 rm <key>');
 
   const removed = [];
@@ -124,7 +133,7 @@ export const rm = async (client, bucketName, [key], clear = clearCdn) => {
     await clear(removed);
   }
 
-  warnIfPending(key, 'rm');
+  warnIfPending(queue, key, 'rm');
 };
 
 // ── dispatch ──────────────────────────────────────────────────────────────────

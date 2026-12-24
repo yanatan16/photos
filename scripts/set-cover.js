@@ -1,4 +1,4 @@
-import { loadCovers, saveCovers } from './coversStore.js';
+import { updateCovers } from './coversStore.js';
 import { publishAfterChange } from './publishList.js';
 
 const run = async () => {
@@ -8,10 +8,11 @@ const run = async () => {
     throw new Error('Usage: node scripts/set-cover.js <album-slug> <photo-filename>');
   }
 
-  const covers = await loadCovers();
-  const previous = covers[albumSlug];
-  covers[albumSlug] = filename;
-  await saveCovers(covers);
+  let previous;
+  await updateCovers((covers) => {
+    previous = covers[albumSlug];
+    return { ...covers, [albumSlug]: filename };
+  });
 
   if (previous) {
     console.log(`Cover for "${albumSlug}" updated: "${previous}" → "${filename}"`);

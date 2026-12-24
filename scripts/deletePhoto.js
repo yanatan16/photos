@@ -3,9 +3,11 @@ import { createS3Client, getBucketName } from './s3client.js';
 import { thumbnailKey, webKey } from './keys.js';
 import { clearCdn } from './cdn.js';
 import { albumSlugFromKey, filenameFromKey } from './favorites.js';
-import { loadFavorites, saveFavorites } from './favoritesStore.js';
-import { loadCovers, saveCovers } from './coversStore.js';
-import { loadLensOverrides, saveLensOverrides } from './lensOverridesStore.js';
+import { createJsonStore } from './jsonStore.js';
+import { FAVORITES_KEY } from './favoritesStore.js';
+import { COVERS_KEY } from './coversStore.js';
+import { LENS_OVERRIDES_KEY } from './lensOverridesStore.js';
+import { EXIF_CACHE_KEY } from './exifStore.js';
 import { setLensOverride } from './lensOverrides.js';
 import { createPendingQueue } from './pendingOriginals.js';
 
@@ -13,46 +15,51 @@ import { createPendingQueue } from './pendingOriginals.js';
 
 export const removeKey = (favorites, key) => favorites.filter(k => k !== key);
 
-export const clearCoverIfMatches = (covers, albumSlug, filename) => {
-  if (covers[albumSlug] !== filename) return covers;
-  const { [albumSlug]: _removed, ...rest } = covers;
+const without = (object, key) => {
+  if (!(key in object)) return object;
+  const { [key]: _removed, ...rest } = object;
   return rest;
 };
 
+export const clearCoverIfMatches = (covers, albumSlug, filename) =>
+  (covers[albumSlug] === filename ? without(covers, albumSlug) : covers);
+
 // ── effect: delete the photo's S3 objects, then clean up references ─────────────
 
-export const deletePhoto = async (key) => {
-  const client = createS3Client();
-  const bucketName = getBucketName();
+export const deletePhoto = async (key, {
+  client = createS3Client(),
+  bucketName = getBucketName(),
+  clear = clearCdn,
+  queue = createPendingQueue(),
+  lock,
+} = {}) => {
+  // Fails on a damaged queue before anything is deleted, since the photo could
+  // not then be taken out of it.
+  queue.load();
 
   const objectKeys = [key, thumbnailKey(key), webKey(key)];
-  for (const objectKey of objectKeys) {
-    await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectKey }));
+  // Cleared even after a partial failure, and before the cleanup below can
+  // fail, so that a deleted photo is not left being served.
+  try {
+    for (const objectKey of objectKeys) {
+      await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectKey }));
+    }
+  } finally {
+    await clear(objectKeys);
   }
-  // Straight after the deletes, so a failure in the cleanup below cannot leave
-  // the deleted photo being served.
-  await clearCdn(objectKeys);
 
   // A queued original is uploaded by a later `upload:originals` run regardless
   // of what has since happened in S3. Leaving it queued after a delete would
   // re-publish the original (with no derivatives) and resurrect this photo.
-  await createPendingQueue().remove(key);
+  await queue.remove(key);
 
-  const favorites = await loadFavorites();
-  const cleanedFavorites = removeKey(favorites, key);
-  if (cleanedFavorites.length !== favorites.length) {
-    await saveFavorites(cleanedFavorites);
-  }
+  const update = (storeKey, fallback, change) =>
+    createJsonStore(storeKey, fallback, { client, bucketName, lock }).update(change);
 
-  const covers = await loadCovers();
-  const cleanedCovers = clearCoverIfMatches(covers, albumSlugFromKey(key), filenameFromKey(key));
-  if (cleanedCovers !== covers) {
-    await saveCovers(cleanedCovers);
-  }
-
-  const lensOverrides = await loadLensOverrides();
-  const { overrides: cleanedOverrides, action } = setLensOverride(lensOverrides, key, '');
-  if (action === 'cleared') {
-    await saveLensOverrides(cleanedOverrides);
-  }
+  await update(FAVORITES_KEY, [], favorites =>
+    (favorites.includes(key) ? removeKey(favorites, key) : favorites));
+  await update(COVERS_KEY, {}, covers =>
+    clearCoverIfMatches(covers, albumSlugFromKey(key), filenameFromKey(key)));
+  await update(LENS_OVERRIDES_KEY, {}, overrides => setLensOverride(overrides, key, '').overrides);
+  await update(EXIF_CACHE_KEY, {}, cache => without(cache, key));
 };

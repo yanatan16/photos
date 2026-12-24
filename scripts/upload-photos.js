@@ -11,7 +11,7 @@ import { createPendingQueue } from './pendingOriginals.js';
 import { listAlbumKeys } from './s3list.js';
 import { withRetry } from './retry.js';
 import { parseExif } from './exif.js';
-import { loadExifCache, saveExifCache } from './exifStore.js';
+import { loadExifCache, updateExifCache } from './exifStore.js';
 import { publishAfterChange } from './publishList.js';
 import {
   expandPaths,
@@ -117,15 +117,13 @@ export const exifFromResults = (results) =>
   );
 
 // One read-merge-write for the whole run rather than a save per photo: the
-// cache is a single JSON object, and concurrent workers each writing all of it
-// would drop each other's entries.
+// cache is a single JSON object, rewritten whole each time.
 const cacheExif = async (exifByKey) => {
   const count = Object.keys(exifByKey).length;
   if (count === 0) return true;
 
   try {
-    const cache = await withRetry(() => loadExifCache());
-    await withRetry(() => saveExifCache({ ...cache, ...exifByKey }));
+    await withRetry(() => updateExifCache(cache => ({ ...cache, ...exifByKey })));
     console.log(`EXIF cached for ${count} photo(s).`);
     return true;
   } catch (error) {

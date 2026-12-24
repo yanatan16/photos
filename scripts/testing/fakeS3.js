@@ -1,0 +1,120 @@
+import { Readable } from 'stream';
+
+// An in-memory S3 for tests: enough of the client for the commands the scripts
+// send, failing the way S3 does.
+
+const PAGE_SIZE = 1000;
+
+const s3Error = (name, status) =>
+  Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
+
+const toBuffer = async (body = '') => {
+  if (typeof body === 'string' || body instanceof Uint8Array) return Buffer.from(body);
+  const chunks = [];
+  for await (const chunk of body) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+};
+
+// 'bytes=0-99', 'bytes=100-' or 'bytes=-100'.
+const slice = (buffer, range) => {
+  if (!range) return buffer;
+  const [, from, to] = range.match(/^bytes=(\d*)-(\d*)$/);
+  if (from === '') return buffer.subarray(Math.max(0, buffer.length - Number(to)));
+  if (Number(from) >= buffer.length) throw s3Error('InvalidRange', 416);
+  return buffer.subarray(Number(from), to === '' ? undefined : Number(to) + 1);
+};
+
+const bodyOf = (buffer) => Object.assign(Readable.from([buffer]), {
+  transformToString: async () => buffer.toString('utf8'),
+  transformToByteArray: async () => new Uint8Array(buffer),
+});
+
+export const createFakeS3 = (initial = {}) => {
+  const objects = new Map(Object.entries(initial).map(([key, body]) => [key, Buffer.from(body)]));
+  const details = new Map();
+  const failures = new Map();
+  const started = new Date();
+
+  const failureId = (commandName, key) => `${commandName} ${key}`;
+
+  const store = (key, body, { ContentType, CacheControl }) => {
+    objects.set(key, body);
+    details.set(key, { ContentType, CacheControl, LastModified: new Date() });
+  };
+
+  const describe = (key, missing) => {
+    if (!objects.has(key)) throw s3Error(missing, 404);
+    return { LastModified: started, ...details.get(key), ContentLength: objects.get(key).length };
+  };
+
+  const commands = {
+    GetObjectCommand: ({ Key, Range }) => {
+      const found = describe(Key, 'NoSuchKey');
+      const part = slice(objects.get(Key), Range);
+      return { ...found, ContentLength: part.length, Body: bodyOf(part) };
+    },
+    HeadObjectCommand: ({ Key }) => describe(Key, 'NotFound'),
+    PutObjectCommand: async (input) => {
+      store(input.Key, await toBuffer(input.Body), input);
+      return {};
+    },
+    CopyObjectCommand: (input) => {
+      const [, ...path] = input.CopySource.replace(/^\//, '').split('/');
+      const source = decodeURIComponent(path.join('/'));
+      const found = describe(source, 'NoSuchKey');
+      store(input.Key, objects.get(source), input.MetadataDirective === 'REPLACE' ? input : found);
+      return {};
+    },
+    // S3 reports success for a key that does not exist.
+    DeleteObjectCommand: ({ Key }) => {
+      objects.delete(Key);
+      details.delete(Key);
+      return {};
+    },
+    // The token is the last key of the page before, so that deleting while
+    // paging skips nothing, as in S3.
+    ListObjectsV2Command: ({ Prefix = '', ContinuationToken, MaxKeys = PAGE_SIZE }) => {
+      const after = ContinuationToken && Buffer.from(ContinuationToken);
+      const keys = [...objects.keys()]
+        .filter(key => key.startsWith(Prefix) && (!after || Buffer.compare(Buffer.from(key), after) > 0))
+        // S3 orders by UTF-8 bytes.
+        .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+      const page = keys.slice(0, MaxKeys);
+      const truncated = keys.length > page.length;
+      return {
+        Contents: page.length === 0 ? undefined : page.map((Key) => {
+          const { ContentLength, LastModified } = describe(Key);
+          return { Key, Size: ContentLength, LastModified };
+        }),
+        KeyCount: page.length,
+        IsTruncated: truncated,
+        NextContinuationToken: truncated ? page.at(-1) : undefined,
+      };
+    },
+  };
+
+  const client = {
+    send: async (command) => {
+      const name = command.constructor.name;
+      const { input } = command;
+      const failure = failures.get(failureId(name, input.Key ?? input.Prefix ?? ''));
+      if (failure) throw failure;
+      if (!commands[name]) throw new Error(`fakeS3 does not support ${name}`);
+      return commands[name](input);
+    },
+    // Read by lib-storage's Upload.
+    config: {
+      requestHandler: {},
+      forcePathStyle: true,
+      requestChecksumCalculation: async () => 'WHEN_REQUIRED',
+      endpoint: async () => ({ protocol: 'https:', hostname: 's3.invalid' }),
+    },
+  };
+
+  return {
+    client,
+    objects,
+    // Every such call fails until it is set again with no error.
+    failOn: (commandName, key, error) => { failures.set(failureId(commandName, key), error); },
+  };
+};

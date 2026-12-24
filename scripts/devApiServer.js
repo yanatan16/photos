@@ -1,6 +1,6 @@
-import { loadFavorites, saveFavorites } from './favoritesStore.js';
+import { loadFavorites, updateFavorites } from './favoritesStore.js';
 import { toggleFavorite, albumSlugFromKey, filenameFromKey } from './favorites.js';
-import { loadCovers, saveCovers } from './coversStore.js';
+import { loadCovers, updateCovers } from './coversStore.js';
 import { deletePhoto } from './deletePhoto.js';
 import { publishList, publishedMessage } from './publishList.js';
 
@@ -70,16 +70,20 @@ export const devApiPlugin = () => ({
     });
 
     server.middlewares.use('/__favorites', postWithKey(async (key) => {
-      const current = await loadFavorites();
-      const { favorites, action } = toggleFavorite(current, key);
-      await saveFavorites(favorites);
+      let action;
+      const favorites = await updateFavorites((current) => {
+        const toggled = toggleFavorite(current, key);
+        action = toggled.action;
+        return toggled.favorites;
+      });
       return { favorites, action };
     }));
 
     server.middlewares.use('/__cover', postWithKey(async (key) => {
-      const covers = await loadCovers();
-      covers[albumSlugFromKey(key)] = filenameFromKey(key);
-      await saveCovers(covers);
+      const covers = await updateCovers(current => ({
+        ...current,
+        [albumSlugFromKey(key)]: filenameFromKey(key),
+      }));
       return { covers };
     }));
 

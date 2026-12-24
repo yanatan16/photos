@@ -36,9 +36,9 @@ const fetchExifChunk = (client, bucketName, key) =>
   downloadObject(client, bucketName, key, `bytes=0-${EXIF_FETCH_BYTES - 1}`);
 
 // Returns how many photos failed.
-const processExif = async ({ client, bucketName, photoKeys, force, concurrency, exifSourceKey, stream, retry }) => {
+const processExif = async ({ client, bucketName, photoKeys, force, concurrency, exifSourceKey, stream, retry, lock }) => {
   console.log('\n── EXIF extraction ──────────────────────────────────────────');
-  const store = createJsonStore(EXIF_CACHE_KEY, {}, { client, bucketName });
+  const store = createJsonStore(EXIF_CACHE_KEY, {}, { client, bucketName, lock });
   // Read even with --force, so that a photo that fails keeps the entry it had.
   const cache = await store.load();
   const toProcess = force ? photoKeys : photoKeys.filter(key => cache[key] === undefined);
@@ -51,11 +51,23 @@ const processExif = async ({ client, bucketName, photoKeys, force, concurrency, 
     return 0;
   }
 
-  // A save serializes the whole cache object, so two overlapping saves can land
-  // out of order and drop entries. Chain them so only one is ever in flight.
+  // Only what this run read is saved, merged into the cache as it then is: the
+  // copy loaded above is stale by now if anything else has edited it.
+  const unsaved = new Map();
+  let entryCount = Object.keys(cache).length;
+
+  const saveUnsaved = async () => {
+    if (unsaved.size === 0) return;
+    const batch = Object.fromEntries(unsaved);
+    const saved = await withRetry(() => store.update(current => ({ ...current, ...batch })), retry);
+    entryCount = Object.keys(saved).length;
+    for (const key of Object.keys(batch)) unsaved.delete(key);
+  };
+
   let pendingSave = Promise.resolve();
+  // A failed save keeps its entries, for the next one to try again.
   const queueSave = () => {
-    pendingSave = pendingSave.then(() => withRetry(() => store.save(cache), retry));
+    pendingSave = pendingSave.then(saveUnsaved).catch(() => {});
   };
 
   const items = toProcess.map(key => ({ id: key, name: key, totalBytes: null }));
@@ -78,7 +90,7 @@ const processExif = async ({ client, bucketName, photoKeys, force, concurrency, 
           onRetry: ({ attempt, attempts }) =>
             display.noteTask(item.id, `retry ${attempt}/${attempts - 1}`),
         });
-        cache[item.id] = await parseExif(buffer);
+        unsaved.set(item.id, await parseExif(buffer));
       } catch (error) {
         display.finishTask(item.id, { error });
         throw error;
@@ -87,16 +99,15 @@ const processExif = async ({ client, bucketName, photoKeys, force, concurrency, 
       display.finishTask(item.id);
       done += 1;
       if (done % 10 === 0) queueSave();
-      return cache[item.id];
     });
   } finally {
     display.stop();
     await pendingSave;
-    await withRetry(() => store.save(cache), retry);
+    await saveUnsaved();
   }
 
   const failures = results.filter(result => result.error);
-  console.log(`Saved cache (${Object.keys(cache).length} entries). Processed ${done} new photos.`);
+  console.log(`Saved cache (${entryCount} entries). Processed ${done} new photos.`);
 
   if (failures.length > 0) {
     console.error(`${failures.length} photo(s) failed EXIF extraction:`);
@@ -217,6 +228,7 @@ export const processPhotos = async ({
   publish = publishAfterChange,
   stream = process.stdout,
   retry,
+  lock,
 }) => {
   console.log('Listing objects...');
   const objects = await listAllObjects(client, bucketName);
@@ -230,7 +242,7 @@ export const processPhotos = async ({
   const shared = { client, bucketName, photoKeys, stream, retry };
 
   const exifFailures = await processExif({
-    ...shared, force, exifSourceKey, concurrency: concurrency ?? EXIF_CONCURRENCY,
+    ...shared, force, exifSourceKey, lock, concurrency: concurrency ?? EXIF_CONCURRENCY,
   });
   const imageFailures = await processImages({
     ...shared, objects, concurrency: concurrency ?? IMAGE_CONCURRENCY,

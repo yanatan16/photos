@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Writable } from 'stream';
 import { processPhotos } from './process.js';
+import { createFakeS3 } from './testing/fakeS3.js';
+import { noLock } from './testing/tempDir.js';
 
 const CACHE_KEY = 'exif-cache.json';
 
@@ -55,6 +57,7 @@ const setup = (t, bucket, { published = true, ...options } = {}) => {
     publish: async () => { calls.publishes += 1; return published; },
     stream: new Writable({ write: (chunk, encoding, done) => done() }),
     retry: { attempts: 2, baseDelayMs: 0 },
+    lock: noLock,
     ...options,
   });
   return { run, calls, output: () => lines.join('\n') };
@@ -139,3 +142,36 @@ test('a failed publish is not reported as done', async (t) => {
   assert.equal(calls.publishes, 1);
   assert.doesNotMatch(output(), /All done/);
 });
+
+// Another program edits the cache while this run is reading photos.
+for (const force of [false, true]) {
+  test(`saving keeps what others wrote during the run (force: ${force})`, async (t) => {
+    const names = Array.from({ length: 12 }, (_, i) => `italy/${String(i).padStart(2, '0')}.jpg`);
+    const s3 = createFakeS3(Object.fromEntries(names.flatMap((key) => [
+      [key, 'photo'],
+      [key.replace('/', '/.thumbnails/'), 'photo'],
+      [key.replace('/', '/.web/'), 'photo'],
+    ]).concat([[CACHE_KEY, '{"japan/a.jpg":{"camera":"Before"}}']])));
+    const cache = () => JSON.parse(s3.objects.get(CACHE_KEY).toString());
+    const client = {
+      send: async (command) => {
+        // The last photo is read after the others' entries have been loaded.
+        if (command.input.Key === names.at(-1) && command.constructor.name === 'GetObjectCommand') {
+          s3.objects.set(CACHE_KEY, Buffer.from(JSON.stringify({
+            ...cache(), 'japan/a.jpg': { camera: 'During' }, 'japan/b.jpg': {},
+          })));
+        }
+        return s3.client.send(command);
+      },
+    };
+    const { run } = setup(t, client, { force, concurrency: 1 });
+
+    await run();
+
+    assert.deepEqual(cache(), {
+      'japan/a.jpg': { camera: 'During' },
+      'japan/b.jpg': {},
+      ...Object.fromEntries(names.map(key => [key, {}])),
+    });
+  });
+}

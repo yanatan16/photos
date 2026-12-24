@@ -1,8 +1,8 @@
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
-import { readFileSync, unlinkSync, writeFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { createS3Client, getBucketName, getPublicUrl } from './s3client.js';
 import { createJsonStore, isMissingObject } from './jsonStore.js';
+import { createFileLock } from './fileLock.js';
 import { listAllObjects } from './s3list.js';
 import { FAVORITES_KEY } from './favoritesStore.js';
 import { COVERS_KEY } from './coversStore.js';
@@ -65,70 +65,6 @@ export const createS3Documents = ({ client, bucketName }) => ({
     }));
   },
 });
-
-// ── lock ──────────────────────────────────────────────────────────────────────
-
-const isRunning = (pid) => {
-  try {
-    // Signal 0 sends nothing; it only checks that the process exists.
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM means it exists but belongs to someone else.
-    return error.code === 'EPERM';
-  }
-};
-
-const ignoreMissing = (operation) => {
-  try {
-    return operation();
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    return null;
-  }
-};
-
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-
-// Keeps two terminals from publishing at once, where the slower one could
-// overwrite the newer list with an older one.
-export const createFileLock = ({
-  path = LOCK_PATH,
-  timeoutMs = 60_000,
-  pollMs = 500,
-  isAlive = isRunning,
-} = {}) => async () => {
-  const deadline = Date.now() + timeoutMs;
-  const readHolder = () => ignoreMissing(() => readFileSync(path, 'utf8'));
-  const remove = () => ignoreMissing(() => unlinkSync(path));
-
-  for (;;) {
-    try {
-      writeFileSync(path, String(process.pid), { flag: 'wx' });
-      return () => {
-        if (readHolder() === String(process.pid)) remove();
-      };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-
-    const holder = readHolder();
-    // Released between the two calls.
-    if (holder === null) continue;
-
-    // An empty file is one whose owner has not written its ID yet.
-    const pid = Number(holder);
-    if (pid > 0 && !isAlive(pid)) {
-      remove();
-      continue;
-    }
-
-    if (Date.now() >= deadline) {
-      throw new Error(`Another publish (process ${holder}) still holds the lock. If none is running, delete ${path}`);
-    }
-    await delay(pollMs);
-  }
-};
 
 // ── publishing ────────────────────────────────────────────────────────────────
 
@@ -207,7 +143,7 @@ export const publishList = createPublisher({
   read: (key) => documents().read(key),
   write: (key, body) => documents().write(key, body),
   syncBlog,
-  lock: createFileLock(),
+  lock: createFileLock({ path: LOCK_PATH }),
 });
 
 export const publishedMessage = ({ albums, favorites, host }) =>

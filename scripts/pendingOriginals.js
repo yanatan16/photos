@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { readFileSync, renameSync, writeFileSync } from 'fs';
 import { fileURLToPath } from 'url';
+import { createExclusive, createFileLock } from './fileLock.js';
 
 // ── location ──────────────────────────────────────────────────────────────────
 
@@ -20,41 +21,59 @@ export const pendingEntriesUnder = (entries, key) =>
   entries.filter(pending => pending.key === key || pending.key.startsWith(`${key}/`));
 
 export const parsePending = (text) => {
-  try {
-    const parsed = JSON.parse(text);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error('not a list');
+  return parsed;
 };
 
 // ── queue ─────────────────────────────────────────────────────────────────────
 
-const readFile = () => (existsSync(PENDING_PATH) ? readFileSync(PENDING_PATH, 'utf8') : '[]');
-const writeFile = (text) => writeFileSync(PENDING_PATH, text);
-
-export const createPendingQueue = ({ read = readFile, write = writeFile } = {}) => {
-  const load = () => parsePending(read());
-
-  // Every upload worker appends to the same manifest. The read AND the write
-  // both have to sit inside the chain — reading outside it lets two workers
-  // start from the same snapshot and the second write loses the first entry.
-  let pending = Promise.resolve();
-  const mutate = (change) => {
-    const result = pending.then(() => {
-      const next = change(load());
-      write(JSON.stringify(next, null, 2));
-      return next;
-    });
-    // Keep the chain alive after a failure: a rejected `pending` would make
-    // every later add/remove reject with the same stale error.
-    pending = result.catch(() => {});
-    return result;
+export const createPendingQueue = ({ path = PENDING_PATH } = {}) => {
+  // Only a missing file is an empty queue. A damaged one still lists originals
+  // waiting to upload, so reading it as empty would lose them.
+  const load = () => {
+    let text;
+    try {
+      text = readFileSync(path, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }
+    try {
+      return parsePending(text);
+    } catch (error) {
+      throw new Error(`The queue of originals at ${path} is damaged: ${error.message}. Repair it by hand.`);
+    }
   };
+
+  // Renamed into place, so that a reader never sees half a file.
+  const save = (entries) => {
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify(entries, null, 2));
+    renameSync(temporary, path);
+  };
+
+  // Upload workers and other programs all append to the same file, so the read
+  // and the write both happen under its lock.
+  const exclusive = createExclusive(createFileLock({
+    path: path.replace(/(\.json)?$/, '.lock'),
+    pollMs: 50,
+  }));
+  const update = (change) => exclusive(() => {
+    const current = load();
+    const next = change(current);
+    if (next !== current) save(next);
+    return next;
+  });
 
   return {
     load,
-    add: (entry) => mutate(entries => addPending(entries, entry)),
-    remove: (key) => mutate(entries => removePending(entries, key)),
+    update,
+    add: (entry) => update(entries => addPending(entries, entry)),
+    remove: (key) => update(entries => removePending(entries, key)),
+    // Leaves a newer entry for the same key, queued while this one was uploading.
+    removeEntry: (entry) => update(entries => entries.filter(
+      pending => pending.key !== entry.key || pending.localPath !== entry.localPath,
+    )),
   };
 };
