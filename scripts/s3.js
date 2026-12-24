@@ -3,8 +3,11 @@ import { createS3Client, getBucketName } from './s3client.js';
 import { formatBytes } from './format.js';
 import { createPendingQueue, pendingEntriesUnder } from './pendingOriginals.js';
 import { listAllObjects } from './s3list.js';
-import { assertAlbumSlug } from './keys.js';
-import { clearCdn } from './cdn.js';
+import { assertAlbumSlug, copySource } from './keys.js';
+import { invalidateCdn, warnCdnNotCleared } from './cdn.js';
+import {
+  deleteAlbum, hasAlbumReferences, loadUnfinishedRename, renameAlbum,
+} from './albumActions.js';
 import { publishAfterChange } from './publishList.js';
 import { pathToFileURL } from 'url';
 
@@ -27,9 +30,9 @@ const ls = async (client, bucketName, [prefix = '']) => {
 };
 
 // The pending-originals queue is keyed by the original's S3 key, which mv/rm
-// can change or remove underneath it. Remapping the queue is out of scope —
-// this only surfaces a warning so a human can re-check the manifest before
-// draining it and writing an original back under a now-stale key.
+// of a single file can change or remove underneath it. That is only a warning,
+// so a human can re-check the manifest before draining it and writing an
+// original back under a now-stale key. Whole albums take their entries along.
 const warnIfPending = (queue, key, verb) => {
   let entries;
   try {
@@ -49,91 +52,100 @@ const warnIfPending = (queue, key, verb) => {
 };
 
 // A failure skips the publish, so what did change is not in the live list.
-const warnIfPartial = (changed, verb) => {
+const warnIfPartial = (changed) => {
   if (changed.length === 0) return;
-  console.error(`\nThe ${verb} stopped partway, so the live album list may be out of date.`
+  console.error('\nThe mv stopped partway, so the live album list may be out of date.'
     + '\nOnce that is fixed, run `npm run publish`.');
 };
 
-// CopySource is sent as a header, so it has to arrive URL-encoded.
-const copySource = (bucketName, key) =>
-  `${bucketName}/${key.split('/').map(encodeURIComponent).join('/')}`;
+const clearOrWarn = async (clear, keys) => {
+  try {
+    await clear(keys);
+  } catch (error) {
+    warnCdnNotCleared(error);
+  }
+};
 
-export const mv = async (client, bucketName, [src, dest], clear = clearCdn, queue = createPendingQueue()) => {
-  if (!src || !dest) throw new Error('Usage: s3 mv <source> <dest>');
-  assertAlbumSlug(dest);
+const mvFile = async (client, bucketName, [src, dest], { clear, queue }) => {
+  console.log(`${src} → ${dest}`);
 
-  // Old and new keys of everything that moved, for clearing the CDN.
+  // Old and new keys, for clearing the CDN.
   const changed = [];
-
-  const moveOne = async (srcKey, destKey) => {
-    await client.send(new CopyObjectCommand({
-      Bucket: bucketName,
-      CopySource: copySource(bucketName, srcKey),
-      Key: destKey,
-    }));
-    // Before the delete, which can fail with the copy already in place.
-    changed.push(srcKey, destKey);
-    await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: srcKey }));
-  };
-
   // Cleared even after a partial failure: what did move has changed.
   try {
-    const albumObjects = await listAllObjects(client, bucketName, `${src}/`);
-
-    if (albumObjects.length > 0) {
-      console.log(`Renaming album "${src}" → "${dest}" (${albumObjects.length} objects)`);
-      for (const obj of albumObjects) {
-        const destKey = dest + obj.Key.slice(src.length);
-        process.stdout.write(`  ${obj.Key} → ${destKey} ... `);
-        await moveOne(obj.Key, destKey);
-        console.log('done');
-      }
-    } else {
-      console.log(`${src} → ${dest}`);
-      await moveOne(src, dest);
-    }
+    await client.send(new CopyObjectCommand({
+      Bucket: bucketName,
+      CopySource: copySource(bucketName, src),
+      Key: dest,
+    }));
+    // Before the delete, which can fail with the copy already in place.
+    changed.push(src, dest);
+    await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: src }));
   } catch (error) {
-    warnIfPartial(changed, 'mv');
+    warnIfPartial(changed);
     throw error;
   } finally {
-    await clear(changed);
+    await clearOrWarn(clear, changed);
   }
 
   warnIfPending(queue, src, 'mv');
 };
 
-export const rm = async (client, bucketName, [key], clear = clearCdn, queue = createPendingQueue()) => {
-  if (!key) throw new Error('Usage: s3 rm <key>');
+const MV_USAGE = 's3 mv <source> <dest>   (an album needs a new name: two cannot be merged)';
 
-  const removed = [];
-  const removeOne = async (objectKey) => {
-    await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectKey }));
-    removed.push(objectKey);
+export const mv = async (client, bucketName, [src, dest], {
+  clear = invalidateCdn, queue = createPendingQueue(), stores, recordPath,
+} = {}) => {
+  if (!src || !dest) throw new Error(`Usage: ${MV_USAGE}`);
+  assertAlbumSlug(dest);
+
+  const objects = await listAllObjects(client, bucketName, `${src}/`);
+
+  // A rename cut off near its end has moved every photo already.
+  const isUnfinishedRename = () => {
+    if (src.includes('/')) return false;
+    const unfinished = loadUnfinishedRename(recordPath);
+    return unfinished?.from === src && unfinished.to === dest;
   };
 
-  try {
-    const albumObjects = await listAllObjects(client, bucketName, `${key}/`);
-
-    if (albumObjects.length > 0) {
-      console.log(`Removing album "${key}" (${albumObjects.length} objects)`);
-      for (const obj of albumObjects) {
-        process.stdout.write(`  ${obj.Key} ... `);
-        await removeOne(obj.Key);
-        console.log('done');
-      }
-    } else {
-      console.log(`Removing ${key}`);
-      await removeOne(key);
-    }
-  } catch (error) {
-    warnIfPartial(removed, 'rm');
-    throw error;
-  } finally {
-    await clear(removed);
+  if (objects.length === 0 && !isUnfinishedRename()) {
+    await mvFile(client, bucketName, [src, dest], { clear, queue });
+    return;
   }
 
+  console.log(`Renaming album "${src}" → "${dest}" (${objects.length} objects)`);
+  const { cdnError } = await renameAlbum({
+    client, bucketName, from: src, to: dest, queue, stores, clear, recordPath,
+  });
+  if (cdnError) warnCdnNotCleared(cdnError);
+};
+
+const rmFile = async (client, bucketName, key, { clear, queue }) => {
+  console.log(`Removing ${key}`);
+  await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
+  await clearOrWarn(clear, [key]);
   warnIfPending(queue, key, 'rm');
+};
+
+export const rm = async (client, bucketName, [key], {
+  clear = invalidateCdn, queue = createPendingQueue(), stores, recordPath,
+} = {}) => {
+  if (!key) throw new Error('Usage: s3 rm <key>');
+
+  const objects = await listAllObjects(client, bucketName, `${key}/`);
+
+  // A delete cut off near its end has removed every photo already.
+  const isUnfinishedDelete = async () =>
+    !key.includes('/') && hasAlbumReferences({ slug: key, queue, stores });
+
+  if (objects.length === 0 && !(await isUnfinishedDelete())) {
+    await rmFile(client, bucketName, key, { clear, queue });
+    return;
+  }
+
+  console.log(`Removing album "${key}" (${objects.length} objects)`);
+  const { cdnError } = await deleteAlbum({ client, bucketName, slug: key, queue, stores, clear, recordPath });
+  if (cdnError) warnCdnNotCleared(cdnError);
 };
 
 // ── dispatch ──────────────────────────────────────────────────────────────────
@@ -146,7 +158,7 @@ const run = async () => {
 
   if (!handler) {
     const names = Object.keys(COMMANDS).join(' | ');
-    throw new Error(`Usage: s3 <${names}> [args]\n\n  s3 ls [prefix]\n  s3 mv <source> <dest>\n  s3 rm <key>`);
+    throw new Error(`Usage: s3 <${names}> [args]\n\n  s3 ls [prefix]\n  ${MV_USAGE}\n  s3 rm <key>`);
   }
 
   const client = createS3Client();

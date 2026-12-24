@@ -1,128 +1,209 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'fs';
+import { join } from 'path';
+import { CopyObjectCommand } from '@aws-sdk/client-s3';
 import { mv, rm } from './s3.js';
+import { createJsonStore } from './jsonStore.js';
+import { createFakeS3 } from './testing/fakeS3.js';
+import { noLock, tempDir } from './testing/tempDir.js';
 
-// Stands in for the real queue file, which tests must not touch.
-const emptyQueue = { load: () => [] };
+const OBJECTS = {
+  'a/1.jpg': 'one',
+  'a/.web/2 1+2.jpg': 'two',
+  'b/3.jpg': 'three',
+  'favorites.json': '["a/1.jpg","b/3.jpg"]',
+};
 
-// Lists `keys` under whatever prefix is asked for and records every write.
-const fakeBucket = (keys, { failOn, failDelete } = {}) => {
-  const writes = [];
-  return {
-    writes,
-    send: async (command) => {
-      const { input } = command;
-      const name = command.constructor.name;
-      if (name === 'ListObjectsV2Command') {
-        return { Contents: keys.filter(key => key.startsWith(input.Prefix)).map(Key => ({ Key })) };
-      }
-      const failing = name === 'DeleteObjectCommand' ? failDelete ?? failOn : failOn;
-      if (input.Key === failing) throw new Error('socket hang up');
-      writes.push({ name, ...input });
-      return {};
+const QUEUE = [{ localPath: '/photos/1.jpg', key: 'a/1.jpg' }];
+
+const fakeQueue = () => {
+  let entries = QUEUE;
+  return { load: () => entries, update: async (change) => { entries = change(entries); return entries; } };
+};
+
+// Nothing here may reach the real queue, stores, record or CDN, so each is
+// always passed.
+const setup = (t, options = {}) => {
+  const print = {
+    log: t.mock.method(console, 'log', () => {}),
+    warn: t.mock.method(console, 'warn', () => {}),
+    error: t.mock.method(console, 'error', () => {}),
+  };
+  const exitCode = process.exitCode;
+  t.after(() => { process.exitCode = exitCode; });
+
+  const s3 = createFakeS3(OBJECTS);
+  const store = (key, fallback) =>
+    createJsonStore(key, fallback, { client: s3.client, bucketName: 'bucket', lock: noLock });
+  const cleared = [];
+  const recordPath = join(tempDir(t), 'rename.json');
+  const injected = {
+    clear: async (keys) => { cleared.push(...keys); },
+    queue: fakeQueue(),
+    stores: {
+      favorites: store('favorites.json', []),
+      covers: store('album-covers.json', {}),
+      lensOverrides: store('lens-overrides.json', {}),
+      exif: store('exif-cache.json', {}),
     },
+    recordPath,
+    ...options,
+  };
+  return {
+    s3,
+    cleared,
+    recordPath,
+    queue: injected.queue,
+    mv: (...args) => mv(s3.client, 'bucket', args, injected),
+    rm: (...args) => rm(s3.client, 'bucket', args, injected),
+    keys: () => [...s3.objects.keys()].filter(key => key.includes('/')).sort(),
+    favorites: () => JSON.parse(s3.objects.get('favorites.json').toString()),
+    printed: (kind) => print[kind].mock.calls.map(call => call.arguments[0]).join('\n'),
   };
 };
 
-const recorder = () => {
-  const cleared = [];
-  return { cleared, clear: async (keys) => { cleared.push(...keys); } };
-};
+const damagedQueue = { load: () => { throw new Error('/x/.pending-originals.json is damaged'); } };
+damagedQueue.update = async () => damagedQueue.load();
 
-// Returns what was printed as an error.
-const quiet = (t) => {
-  t.mock.method(console, 'log', () => {});
-  const error = t.mock.method(console, 'error', () => {});
-  t.mock.method(process.stdout, 'write', () => true);
-  return () => error.mock.calls.map(call => call.arguments[0]).join('\n');
-};
+const hangUp = new Error('socket hang up');
 
 test('mv refuses a reserved destination before any request', async () => {
   const client = { send: async () => assert.fail('no request expected') };
   await assert.rejects(mv(client, 'bucket', ['old-album', 'client']), /reserved/);
 });
 
-test('mv URL-encodes the copy source and clears old and new keys', async (t) => {
-  quiet(t);
-  const client = fakeBucket(['a/.web/DSCF4036 1+2.jpg']);
-  const { cleared, clear } = recorder();
+// ── whole albums ──────────────────────────────────────────────────────────────
 
-  await mv(client, 'bucket', ['a', 'b'], clear, emptyQueue);
+test('mv renames an album with everything kept under its name', async (t) => {
+  const s3 = setup(t);
 
-  assert.equal(client.writes[0].CopySource, 'bucket/a/.web/DSCF4036%201%2B2.jpg');
-  assert.equal(client.writes[0].Key, 'b/.web/DSCF4036 1+2.jpg');
-  assert.deepEqual(cleared, ['a/.web/DSCF4036 1+2.jpg', 'b/.web/DSCF4036 1+2.jpg']);
+  await s3.mv('a', 'c');
+
+  assert.deepEqual(s3.keys(), ['b/3.jpg', 'c/.web/2 1+2.jpg', 'c/1.jpg']);
+  assert.deepEqual(s3.favorites(), ['c/1.jpg', 'b/3.jpg']);
+  assert.deepEqual(s3.queue.load(), [{ localPath: '/photos/1.jpg', key: 'c/1.jpg' }]);
+  assert.deepEqual(s3.cleared, ['a/*', 'c/*']);
+  assert.equal(s3.printed('warn'), '');
 });
 
-test('mv still clears what moved when a later object fails', async (t) => {
-  quiet(t);
-  const client = fakeBucket(['a/1.jpg', 'a/2.jpg'], { failOn: 'b/2.jpg' });
-  const { cleared, clear } = recorder();
-
-  await assert.rejects(mv(client, 'bucket', ['a', 'b'], clear, emptyQueue), /socket hang up/);
-
-  assert.deepEqual(cleared, ['a/1.jpg', 'b/1.jpg']);
+test('mv takes a new album name that is not in the usual form', async (t) => {
+  const s3 = setup(t);
+  await s3.mv('a', 'My_Album.2');
+  assert.equal(s3.s3.objects.has('My_Album.2/1.jpg'), true);
 });
 
-test('rm clears every removed key', async (t) => {
-  quiet(t);
-  const client = fakeBucket(['a/1.jpg', 'a/2.jpg']);
-  const { cleared, clear } = recorder();
+test('mv refuses to merge an album into another', async (t) => {
+  const s3 = setup(t);
+  await assert.rejects(s3.mv('a', 'b'), /already an album named "b"/);
+  await assert.rejects(s3.mv(), /Usage.*cannot be merged/);
+  assert.deepEqual(s3.keys(), ['a/.web/2 1+2.jpg', 'a/1.jpg', 'b/3.jpg']);
+});
 
-  await rm(client, 'bucket', ['a'], clear, emptyQueue);
+test('mv finishes a rename whose photos had all moved', async (t) => {
+  const s3 = setup(t);
+  s3.s3.failOn('PutObjectCommand', 'favorites.json', hangUp);
+  await s3.s3.client.send(new CopyObjectCommand({ Bucket: 'bucket', CopySource: 'bucket/a/1.jpg', Key: 'c/1.jpg' }));
+  for (const key of ['a/1.jpg', 'a/.web/2 1+2.jpg']) s3.s3.objects.delete(key);
+  writeFileSync(s3.recordPath, '{"from":"a","to":"c"}');
 
-  assert.deepEqual(cleared, ['a/1.jpg', 'a/2.jpg']);
+  await assert.rejects(s3.mv('a', 'c'), /socket hang up.*again/s);
+  s3.s3.failOn('PutObjectCommand', 'favorites.json', null);
+  await s3.mv('a', 'c');
+
+  assert.deepEqual(s3.favorites(), ['c/1.jpg', 'b/3.jpg']);
+});
+
+test('rm removes an album with everything kept under its name', async (t) => {
+  const s3 = setup(t);
+
+  await s3.rm('a');
+
+  assert.deepEqual(s3.keys(), ['b/3.jpg']);
+  assert.deepEqual(s3.favorites(), ['b/3.jpg']);
+  assert.deepEqual(s3.queue.load(), []);
+  assert.deepEqual(s3.cleared, ['a/*']);
+});
+
+test('rm finishes a delete whose photos were all gone', async (t) => {
+  const s3 = setup(t);
+  s3.s3.failOn('PutObjectCommand', 'favorites.json', hangUp);
+  await assert.rejects(s3.rm('a'), /socket hang up.*again/s);
+  assert.deepEqual(s3.keys(), ['b/3.jpg']);
+
+  s3.s3.failOn('PutObjectCommand', 'favorites.json', null);
+  await s3.rm('a');
+
+  assert.deepEqual(s3.favorites(), ['b/3.jpg']);
+});
+
+test('a damaged queue stops the mv or rm of an album', async (t) => {
+  const s3 = setup(t, { queue: damagedQueue });
+  const before = s3.keys();
+  await assert.rejects(s3.mv('a', 'c'), /pending-originals\.json is damaged/);
+  await assert.rejects(s3.rm('a'), /pending-originals\.json is damaged/);
+  assert.deepEqual(s3.keys(), before);
+});
+
+test('a CDN failure is a warning that fails the command', async (t) => {
+  const clear = async () => { throw Object.assign(new Error('throttled'), { paths: ['/a/*'] }); };
+  for (const action of [s3 => s3.mv('a', 'c'), s3 => s3.rm('a'), s3 => s3.mv('a/1.jpg', 'a/9.jpg'), s3 => s3.rm('a/1.jpg')]) {
+    process.exitCode = 0;
+    const s3 = setup(t, { clear });
+    await action(s3);
+    assert.match(s3.printed('warn'), /CDN cache was not cleared: throttled/);
+    assert.equal(process.exitCode, 1);
+    t.mock.restoreAll();
+  }
+});
+
+// ── single files ──────────────────────────────────────────────────────────────
+
+test('mv moves one file and clears its old and new keys', async (t) => {
+  const s3 = setup(t);
+  await s3.mv('a/.web/2 1+2.jpg', 'b/.web/2 1+2.jpg');
+  assert.deepEqual(s3.keys(), ['a/1.jpg', 'b/.web/2 1+2.jpg', 'b/3.jpg']);
+  assert.deepEqual(s3.cleared, ['a/.web/2 1+2.jpg', 'b/.web/2 1+2.jpg']);
+});
+
+test('rm removes one file, and warns if its original is waiting', async (t) => {
+  const s3 = setup(t);
+  await s3.rm('a/1.jpg');
+  assert.deepEqual(s3.keys(), ['a/.web/2 1+2.jpg', 'b/3.jpg']);
+  assert.deepEqual(s3.cleared, ['a/1.jpg']);
+  assert.match(s3.printed('warn'), /1 pending original.*"a\/1\.jpg".*rm/);
 });
 
 const STALE_LIST = /live album list may be out of date[\s\S]*npm run publish/;
 
-test('mv and rm say the live list may be out of date when they stop partway', async (t) => {
-  const errors = quiet(t);
-  const { clear } = recorder();
-  const bucket = (options) => fakeBucket(['a/1.jpg', 'a/2.jpg'], options);
-
-  await assert.rejects(mv(bucket({ failOn: 'b/2.jpg' }), 'bucket', ['a', 'b'], clear, emptyQueue));
-  assert.match(errors(), STALE_LIST);
-
-  console.error.mock.resetCalls();
-  await assert.rejects(rm(bucket({ failOn: 'a/2.jpg' }), 'bucket', ['a'], clear, emptyQueue));
-  assert.match(errors(), STALE_LIST);
-});
-
 test('a photo copied but not removed counts as partway', async (t) => {
-  const errors = quiet(t);
-  const { cleared, clear } = recorder();
-  const client = fakeBucket(['a/1.jpg'], { failDelete: 'a/1.jpg' });
+  const s3 = setup(t);
+  s3.s3.failOn('DeleteObjectCommand', 'a/1.jpg', hangUp);
 
-  await assert.rejects(mv(client, 'bucket', ['a', 'b'], clear, emptyQueue));
+  await assert.rejects(s3.mv('a/1.jpg', 'c/1.jpg'), /socket hang up/);
 
-  assert.match(errors(), STALE_LIST);
-  assert.deepEqual(cleared, ['a/1.jpg', 'b/1.jpg']);
+  assert.match(s3.printed('error'), STALE_LIST);
+  assert.deepEqual(s3.cleared, ['a/1.jpg', 'c/1.jpg']);
 });
 
 test('says nothing about the live list when nothing changed', async (t) => {
-  const errors = quiet(t);
-  const { clear } = recorder();
+  const s3 = setup(t);
+  s3.s3.failOn('CopyObjectCommand', 'c/1.jpg', hangUp);
+  s3.s3.failOn('DeleteObjectCommand', 'a/1.jpg', hangUp);
 
-  await assert.rejects(mv(fakeBucket(['a/1.jpg'], { failOn: 'b/1.jpg' }), 'bucket', ['a', 'b'], clear, emptyQueue));
-  await assert.rejects(rm(fakeBucket(['a/1.jpg'], { failOn: 'a/1.jpg' }), 'bucket', ['a'], clear, emptyQueue));
+  await assert.rejects(s3.mv('a/1.jpg', 'c/1.jpg'), /socket hang up/);
+  await assert.rejects(s3.rm('a/1.jpg'), /socket hang up/);
 
-  assert.equal(errors(), '');
+  assert.equal(s3.printed('error'), '');
 });
 
 // The bucket has changed by then, so the command must go on to publish.
-test('a damaged queue is reported without failing a finished mv or rm', async (t) => {
-  quiet(t);
-  const before = process.exitCode;
-  t.after(() => { process.exitCode = before; });
-  const warn = t.mock.method(console, 'warn', () => {});
-  const { clear } = recorder();
-  const queue = { load: () => { throw new Error('/x/.pending-originals.json is damaged'); } };
+test('a damaged queue is reported without failing the finished mv or rm of a file', async (t) => {
+  const s3 = setup(t, { queue: damagedQueue });
 
-  await mv(fakeBucket(['a/1.jpg']), 'bucket', ['a', 'b'], clear, queue);
-  await rm(fakeBucket(['a/1.jpg']), 'bucket', ['a'], clear, queue);
+  await s3.mv('a/1.jpg', 'c/1.jpg');
+  await s3.rm('c/1.jpg');
 
-  assert.equal(warn.mock.calls.length, 2);
-  assert.match(warn.mock.calls[0].arguments[0], /pending-originals\.json is damaged/);
+  assert.equal(s3.printed('warn').match(/pending-originals\.json is damaged/g).length, 2);
   assert.equal(process.exitCode, 1);
 });

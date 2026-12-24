@@ -33,6 +33,9 @@ public/albums.json
 .pending-originals.json
 .pending-originals.json.*.tmp
 
+# Names an album rename that has not finished
+.admin-rename.json*
+
 # CDK output
 infra/cdk.out
 
