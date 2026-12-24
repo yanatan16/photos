@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderBar, renderDisplay, createProgressDisplay } from './progress.js';
+import { renderBar, renderDisplay, createProgressDisplay, createHookedDisplay } from './progress.js';
 
 const task = (overrides = {}) => ({
   name: 'photo.jpg',
@@ -227,4 +227,22 @@ test('a task with no total yet still renders in count mode', () => {
   const output = stream.writes.join('');
   assert.match(output, /resizing/);
   assert.doesNotMatch(output, /a\.jpg.*%/);
+});
+
+// The CDN is cleared, and may warn, right after the last item finishes.
+test('createHookedDisplay stops on the last item and does not paint again', () => {
+  const writes = [];
+  const stream = { isTTY: true, write: (text) => writes.push(text) };
+  const items = [{ id: 'a', name: 'a.jpg' }, { id: 'b', name: 'b.jpg' }];
+  const { hooks, stop } = createHookedDisplay({ label: 'Uploading', items, stream });
+
+  hooks.onFinish(items[0]);
+  const before = writes.length;
+  hooks.onFinish(items[1], { error: new Error('socket hang up') });
+  assert.equal(writes.at(-1), '\x1b[?25h');
+  assert.ok(writes.length > before);
+
+  const painted = writes.length;
+  stop();
+  assert.equal(writes.length, painted);
 });

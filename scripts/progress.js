@@ -169,3 +169,34 @@ export const createProgressDisplay = ({
     },
   };
 };
+
+// ── upload hooks ──────────────────────────────────────────────────────────────
+
+// A display driven by the hooks of uploadPhotos and uploadOriginals. It stops
+// as soon as the last item finishes: they go on to clear the CDN, whose
+// warnings a redraw would paint over.
+export const createHookedDisplay = (options) => {
+  let display = createProgressDisplay(options);
+  let remaining = options.items.length;
+
+  // Safe to call again: a second stop would repaint over what was printed since.
+  const stop = () => {
+    display?.stop();
+    display = null;
+  };
+
+  return {
+    stop,
+    hooks: {
+      onStart: (item) => display?.startTask(item.id),
+      onNote: (item, note) => display?.noteTask(item.id, note),
+      onTotal: (item, total) => display?.setTaskTotal(item.id, total),
+      onProgress: (item, loaded) => display?.updateTask(item.id, loaded),
+      onFinish: (item, outcome) => {
+        display?.finishTask(item.id, outcome);
+        remaining -= 1;
+        if (remaining === 0) stop();
+      },
+    },
+  };
+};

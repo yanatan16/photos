@@ -1,0 +1,145 @@
+import { createReadStream, statSync } from 'fs';
+import { basename } from 'path';
+import { HeadObjectCommand } from '@aws-sdk/client-s3';
+import { mapWithConcurrency } from './concurrency.js';
+import { uploadToS3, contentTypeFor } from './upload.js';
+import { listAlbumKeys } from './s3list.js';
+import { clearCdn } from './cdn.js';
+
+// Shared by the upload:originals command and the admin server, which runs for a
+// long time: nothing here prints, exits or sets the exit code.
+
+// ── filesystem ────────────────────────────────────────────────────────────────
+
+// One stat decides both existence and size. Checking them separately leaves a
+// window where a file can vanish between the two calls, and an ENOENT there
+// would throw out of the batch instead of being handled as a missing entry.
+const sizeOf = (path) => {
+  try {
+    return statSync(path).size;
+  } catch {
+    return null;
+  }
+};
+
+// ── CDN ───────────────────────────────────────────────────────────────────────
+
+// Only an original that overwrote one can have a stale copy in the CDN, and
+// clearing first-time uploads would spend billed invalidation paths on nothing.
+export const replacedKeys = (uploadedKeys, presentKeys) =>
+  uploadedKeys.filter(key => presentKeys.has(key));
+
+// Has to run before the uploads, after which every key exists.
+const listPresentKeys = async (client, bucketName, keys) => {
+  const albums = [...new Set(keys.map(key => key.split('/')[0]))];
+  const listings = await Promise.all(albums.map(album => listAlbumKeys(client, bucketName, album)));
+  return new Set(listings.flatMap(listing => [...listing]));
+};
+
+// ── confirmation ──────────────────────────────────────────────────────────────
+
+// A resolved upload alone is not proof: the staged copy may be the only other
+// one, so S3 must also hold as many bytes as the local file.
+const assertStored = async (client, bucketName, { key, localPath }) => {
+  const { ContentLength } = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }));
+  const size = sizeOf(localPath);
+  if (ContentLength !== size) {
+    throw new Error(`S3 holds ${ContentLength} bytes but the local file has ${size ?? 'gone'}`);
+  }
+};
+
+// ── upload ────────────────────────────────────────────────────────────────────
+
+// Besides the hooks uploadPhotos takes, `onPlan({ items, dropped })` is called
+// once, before any upload, for a caller that lists the items up front.
+export const uploadOriginals = async ({
+  client,
+  bucketName,
+  queue,
+  entries = queue.load(),
+  concurrency = 6,
+  hooks = {},
+  send = uploadToS3,
+  clear = clearCdn,
+  isStaged = () => false,
+  removeStaged,
+}) => {
+  const stated = entries.map(entry => ({ entry, size: sizeOf(entry.localPath) }));
+  const dropped = stated.filter(({ size }) => size === null).map(({ entry }) => entry);
+  const ready = stated.filter(({ size }) => size !== null).map(({ entry, size }) => ({
+    entry,
+    item: {
+      id: entry.key,
+      key: entry.key,
+      localPath: entry.localPath,
+      name: basename(entry.localPath),
+      totalBytes: size,
+    },
+  }));
+
+  // A moved or deleted original will never upload, so it is dropped rather than
+  // reported again on every run. A newer entry for the same key stays.
+  for (const entry of dropped) await queue.removeEntry(entry);
+
+  hooks.onPlan?.({ items: ready.map(({ item }) => item), dropped });
+  if (ready.length === 0) return { results: [], dropped };
+
+  const entryOf = new Map(ready.map(({ item, entry }) => [item, entry]));
+  const items = [...entryOf.keys()];
+  const presentKeys = await listPresentKeys(client, bucketName, items.map(item => item.key));
+  // Noted as each transfer lands: a task can still fail afterwards, with the
+  // object already replaced.
+  const uploadedKeys = [];
+
+  const outcomes = await mapWithConcurrency(items, concurrency, async (item) => {
+    hooks.onStart?.(item);
+    hooks.onTotal?.(item, item.totalBytes);
+
+    try {
+      await send(client, bucketName, {
+        key: item.key,
+        contentType: contentTypeFor(item.localPath),
+        createBody: () => createReadStream(item.localPath),
+      }, {
+        onAttemptStart: () => hooks.onProgress?.(item, 0),
+        onProgress: (loaded) => hooks.onProgress?.(item, loaded),
+        onRetry: ({ attempt, attempts }) => {
+          hooks.onProgress?.(item, 0);
+          hooks.onNote?.(item, `retry ${attempt}/${attempts - 1}`);
+        },
+      });
+      uploadedKeys.push(item.key);
+      await assertStored(client, bucketName, item);
+
+      // Removed one at a time as each lands, so Ctrl-C leaves an accurate
+      // manifest and a re-run resumes instead of restarting.
+      try {
+        await queue.removeEntry(entryOf.get(item));
+      } catch (error) {
+        // The upload itself succeeded — a failure here is the manifest write,
+        // not the transfer, and must not be reported as an upload failure.
+        throw new Error(`uploaded, but failed to update the queue: ${error.message}`);
+      }
+    } catch (error) {
+      hooks.onFinish?.(item, { error });
+      throw error;
+    }
+
+    if (isStaged(item.localPath)) {
+      try {
+        await removeStaged(item.localPath);
+      } catch (error) {
+        // The original is safe in S3; a copy left behind only costs disk space.
+        hooks.onNote?.(item, `staged copy not removed: ${error.message}`);
+      }
+    }
+    hooks.onFinish?.(item);
+  });
+
+  await clear(replacedKeys(uploadedKeys, presentKeys));
+
+  return {
+    results: outcomes.map(({ item, error }) => (error ? { item, error } : { item })),
+    dropped,
+  };
+};
