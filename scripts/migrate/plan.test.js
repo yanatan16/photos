@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planCopy, compareListings } from './plan.js';
+import { planCopy, compareListings, assertBeforeCutover } from './plan.js';
 
 const EARLY = new Date('2026-01-01T00:00:00Z');
 const LATE = new Date('2026-06-01T00:00:00Z');
@@ -61,4 +61,30 @@ test('compareListings reports missing, resized and extra keys', () => {
     differing: ['italy/b.jpg'],
     extra: ['italy/c.jpg'],
   });
+});
+
+test('assertBeforeCutover allows the CloudFront address', () => {
+  assertBeforeCutover('https://d111111abcdef8.cloudfront.net');
+});
+
+test('assertBeforeCutover refuses the live host however it is written', () => {
+  for (const url of [
+    'https://photos.joneisen.me',
+    'https://photos.joneisen.me/',
+    'HTTPS://Photos.JonEisen.me/some/path/',
+    'http://photos.joneisen.me:8080',
+    'https://photos.joneisen.me.',
+  ]) {
+    assert.throws(
+      () => assertBeforeCutover(url),
+      /already moved to AWS.*overwrite newer favorites, covers and photos.*CloudFront address/s,
+      url,
+    );
+  }
+});
+
+test('assertBeforeCutover refuses when it cannot tell', () => {
+  for (const url of [undefined, '', 'photos.joneisen.me', 'photos.joneisen.me:443', 'not a url']) {
+    assert.throws(() => assertBeforeCutover(url), /PHOTOS_PUBLIC_URL.*CloudFront address/s, String(url));
+  }
 });

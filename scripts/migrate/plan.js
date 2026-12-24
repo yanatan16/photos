@@ -3,6 +3,31 @@ import { COVERS_KEY } from '../coversStore.js';
 import { LENS_OVERRIDES_KEY } from '../lensOverridesStore.js';
 import { EXIF_CACHE_KEY } from '../exifStore.js';
 
+const LIVE_HOST = 'photos.joneisen.me';
+const BEFORE_CUTOVER = 'Before cutover, PHOTOS_PUBLIC_URL should be the CloudFront address.';
+
+const hostOf = (url) => {
+  try {
+    // A trailing dot names the same host.
+    return new URL(url).hostname.replace(/\.$/, '');
+  } catch {
+    return '';
+  }
+};
+
+// Once the live site is on AWS, S3 is the newer side and copying from R2 would
+// destroy what has changed since. Cutover points PHOTOS_PUBLIC_URL at the live
+// host, so that is the sign; without a readable value there is no telling.
+export const assertBeforeCutover = (publicUrl) => {
+  const host = hostOf(publicUrl);
+  if (!host) {
+    throw new Error(`Cannot tell whether the site has moved to AWS: PHOTOS_PUBLIC_URL is missing or not a URL. ${BEFORE_CUTOVER}`);
+  }
+  if (host === LIVE_HOST) {
+    throw new Error(`Refusing to copy: the site has already moved to AWS, and copying from R2 again would overwrite newer favorites, covers and photos. ${BEFORE_CUTOVER}`);
+  }
+};
+
 // These are edited in place, often without changing size.
 const ALWAYS_COPY = new Set([FAVORITES_KEY, COVERS_KEY, LENS_OVERRIDES_KEY, EXIF_CACHE_KEY]);
 

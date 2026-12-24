@@ -82,6 +82,7 @@ const run = async (source, dest, options = {}) => {
     stream: new Writable({ write: (chunk, encoding, done) => done() }),
     retry: { attempts: 2, baseDelayMs: 0 },
     isTerminal: true,
+    publicUrl: 'https://d111111abcdef8.cloudfront.net',
     confirm: async () => { throw new Error('should not ask'); },
     ...options,
   });
@@ -240,4 +241,24 @@ test('fails when the final listing does not match, even if every upload reported
 
   assert.equal(ok, false);
   assert.match(output, /missing from S3[\s\S]*italy\/a\.jpg/);
+});
+
+test('refuses after cutover, with or without --prune, before calling either service', async () => {
+  for (const publicUrl of ['https://photos.joneisen.me', undefined]) {
+    for (const prune of [false, true]) {
+      const source = fakeBucket({ 'italy/a.jpg': 'photo' });
+      const dest = fakeBucket({ 'italy/new.jpg': 'x' });
+
+      await assert.rejects(run(source, dest, { publicUrl, prune }), /CloudFront address/);
+      assert.deepEqual([...source.commands, ...dest.commands], []);
+    }
+  }
+});
+
+test('a successful copy ends by reminding to publish; a failed one does not', async () => {
+  const good = await run(fakeBucket({ 'italy/a.jpg': 'photo' }), fakeBucket());
+  assert.match(good.output.split('\n').at(-1), /npm run publish/);
+
+  const bad = await run(fakeBucket({ 'italy/a.jpg': 'photo' }), fakeBucket({ 'italy/gone.jpg': 'x' }));
+  assert.doesNotMatch(bad.output, /npm run publish/);
 });

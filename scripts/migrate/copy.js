@@ -1,5 +1,6 @@
 // Copies the photo bucket from R2 to S3 and checks the result. Safe to re-run:
-// it copies only what is missing or changed. R2 is only read.
+// it copies only what is missing or changed. R2 is only read. Refuses to run
+// after cutover.
 //
 //   npm run migrate:copy
 //   npm run migrate:copy -- --prune   # also delete from S3 what R2 no longer has
@@ -15,7 +16,7 @@ import { uploadToS3, contentTypeFor } from '../upload.js';
 import { listAllObjects } from '../s3list.js';
 import { withRetry } from '../retry.js';
 import { createR2Client, getR2BucketName } from './r2client.js';
-import { compareListings, planCopy } from './plan.js';
+import { assertBeforeCutover, compareListings, planCopy } from './plan.js';
 
 const DEFAULT_CONCURRENCY = 6;
 const PRUNE_COMMAND = 'npm run migrate:copy -- --prune';
@@ -154,6 +155,7 @@ const report = (log, title, keys) => {
 export const migrate = async ({
   source,
   dest,
+  publicUrl,
   prune: shouldPrune = false,
   concurrency = DEFAULT_CONCURRENCY,
   isTerminal = Boolean(process.stdin.isTTY && process.stdout.isTTY),
@@ -162,6 +164,7 @@ export const migrate = async ({
   stream = process.stdout,
   retry,
 }) => {
+  assertBeforeCutover(publicUrl);
   // Checked first, rather than after hours of copying.
   if (shouldPrune && !isTerminal) {
     throw new Error('--prune asks for confirmation, so it has to run in a terminal.');
@@ -195,6 +198,8 @@ export const migrate = async ({
   log(ok
     ? `\nVerified: ${after.sources.length} object(s) in R2 are all in S3 with matching sizes.`
     : '\nS3 does not match R2.');
+  // The copy moves objects only; the site reads the published list.
+  if (ok) log('Run `npm run publish` to rebuild the live album list.');
   return ok;
 };
 
@@ -208,6 +213,7 @@ const main = async () => {
   const ok = await migrate({
     source: { client: createR2Client(), bucketName: getR2BucketName() },
     dest: { client: createS3Client(), bucketName: getBucketName() },
+    publicUrl: process.env.PHOTOS_PUBLIC_URL,
     prune: rest.includes('--prune'),
     concurrency: concurrency ?? DEFAULT_CONCURRENCY,
   });
