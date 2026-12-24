@@ -31,3 +31,6 @@ dist-ssr
 src/data/photos.json
 public/albums.json
 .pending-originals.json
+
+# CDK output
+infra/cdk.out
