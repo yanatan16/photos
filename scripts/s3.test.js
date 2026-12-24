@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mv, rm } from './s3.js';
 
 // Lists `keys` under whatever prefix is asked for and records every write.
-const fakeBucket = (keys, { failOn } = {}) => {
+const fakeBucket = (keys, { failOn, failDelete } = {}) => {
   const writes = [];
   return {
     writes,
@@ -13,7 +13,8 @@ const fakeBucket = (keys, { failOn } = {}) => {
       if (name === 'ListObjectsV2Command') {
         return { Contents: keys.filter(key => key.startsWith(input.Prefix)).map(Key => ({ Key })) };
       }
-      if (input.Key === failOn) throw new Error('socket hang up');
+      const failing = name === 'DeleteObjectCommand' ? failDelete ?? failOn : failOn;
+      if (input.Key === failing) throw new Error('socket hang up');
       writes.push({ name, ...input });
       return {};
     },
@@ -25,9 +26,12 @@ const recorder = () => {
   return { cleared, clear: async (keys) => { cleared.push(...keys); } };
 };
 
+// Returns what was printed as an error.
 const quiet = (t) => {
   t.mock.method(console, 'log', () => {});
+  const error = t.mock.method(console, 'error', () => {});
   t.mock.method(process.stdout, 'write', () => true);
+  return () => error.mock.calls.map(call => call.arguments[0]).join('\n');
 };
 
 test('mv refuses a reserved destination before any request', async () => {
@@ -65,4 +69,40 @@ test('rm clears every removed key', async (t) => {
   await rm(client, 'bucket', ['a'], clear);
 
   assert.deepEqual(cleared, ['a/1.jpg', 'a/2.jpg']);
+});
+
+const STALE_LIST = /live album list may be out of date[\s\S]*npm run publish/;
+
+test('mv and rm say the live list may be out of date when they stop partway', async (t) => {
+  const errors = quiet(t);
+  const { clear } = recorder();
+  const bucket = (options) => fakeBucket(['a/1.jpg', 'a/2.jpg'], options);
+
+  await assert.rejects(mv(bucket({ failOn: 'b/2.jpg' }), 'bucket', ['a', 'b'], clear));
+  assert.match(errors(), STALE_LIST);
+
+  console.error.mock.resetCalls();
+  await assert.rejects(rm(bucket({ failOn: 'a/2.jpg' }), 'bucket', ['a'], clear));
+  assert.match(errors(), STALE_LIST);
+});
+
+test('a photo copied but not removed counts as partway', async (t) => {
+  const errors = quiet(t);
+  const { cleared, clear } = recorder();
+  const client = fakeBucket(['a/1.jpg'], { failDelete: 'a/1.jpg' });
+
+  await assert.rejects(mv(client, 'bucket', ['a', 'b'], clear));
+
+  assert.match(errors(), STALE_LIST);
+  assert.deepEqual(cleared, ['a/1.jpg', 'b/1.jpg']);
+});
+
+test('says nothing about the live list when nothing changed', async (t) => {
+  const errors = quiet(t);
+  const { clear } = recorder();
+
+  await assert.rejects(mv(fakeBucket(['a/1.jpg'], { failOn: 'b/1.jpg' }), 'bucket', ['a', 'b'], clear));
+  await assert.rejects(rm(fakeBucket(['a/1.jpg'], { failOn: 'a/1.jpg' }), 'bucket', ['a'], clear));
+
+  assert.equal(errors(), '');
 });

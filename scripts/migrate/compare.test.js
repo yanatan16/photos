@@ -45,6 +45,11 @@ test('diffLists reports missing albums, photos, favorites and order', () => {
   assert.match(diffLists(one, other).join('\n'), /album order/);
 });
 
+test('diffLists names a favorite with a bare % in its name', () => {
+  const full = list('https://a.test', { filename: '100% 1.jpg' });
+  assert.match(diffLists(full, { ...full, favorites: [] }).join('\n'), /favorite ute-100-2026\/100% 1\.jpg: only in R2/);
+});
+
 const fakeBucket = (keys, stored = {}) => ({
   send: async ({ constructor, input }) => {
     if (constructor.name === 'ListObjectsV2Command') {

@@ -310,8 +310,10 @@ const run = async () => {
     display.stop();
   }
 
-  // Without --force nothing is overwritten. Failed photos are included because
-  // one of their derivatives may have been replaced before the failure.
+  // Without --force only incomplete photos are sent. One that has just one of its
+  // derivatives has both sent again, but from the same photo, so an old copy in
+  // the CDN does no harm. Failed photos are included because one of their
+  // derivatives may have been replaced before the failure.
   if (force) {
     await clearCdn(items.flatMap(item => [thumbnailKey(item.key), webKey(item.key)]));
   }

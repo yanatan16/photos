@@ -5,6 +5,7 @@
 import { isDeepStrictEqual } from 'util';
 import { pathToFileURL } from 'url';
 import { createS3Client, getBucketName, getPublicUrl } from '../s3client.js';
+import { favoriteKeyFromUrl } from '../favorites.js';
 import { assertHasAlbums, loadAlbumList } from '../publishList.js';
 import { createR2Client, getR2BucketName, getR2PublicUrl } from './r2client.js';
 
@@ -69,8 +70,8 @@ export const diffLists = (a, b) => {
     }),
     // Their fields are compared with the albums they belong to.
     ...diffKeyed(left.favorites, right.favorites, {
-      keyOf: photo => new URL(photo.url).pathname,
-      label: path => `favorite ${decodeURIComponent(path)}`,
+      keyOf: photo => favoriteKeyFromUrl(photo.url),
+      label: key => `favorite ${key}`,
       order: 'favorite order',
     }),
   ];

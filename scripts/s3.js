@@ -39,6 +39,13 @@ const warnIfPending = (key, verb) => {
   console.warn('Re-check .pending-originals.json before running `npm run upload:originals`.');
 };
 
+// A failure skips the publish, so what did change is not in the live list.
+const warnIfPartial = (changed, verb) => {
+  if (changed.length === 0) return;
+  console.error(`\nThe ${verb} stopped partway, so the live album list may be out of date.`
+    + '\nOnce that is fixed, run `npm run publish`.');
+};
+
 // CopySource is sent as a header, so it has to arrive URL-encoded.
 const copySource = (bucketName, key) =>
   `${bucketName}/${key.split('/').map(encodeURIComponent).join('/')}`;
@@ -56,8 +63,9 @@ export const mv = async (client, bucketName, [src, dest], clear = clearCdn) => {
       CopySource: copySource(bucketName, srcKey),
       Key: destKey,
     }));
-    await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: srcKey }));
+    // Before the delete, which can fail with the copy already in place.
     changed.push(srcKey, destKey);
+    await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: srcKey }));
   };
 
   // Cleared even after a partial failure: what did move has changed.
@@ -76,6 +84,9 @@ export const mv = async (client, bucketName, [src, dest], clear = clearCdn) => {
       console.log(`${src} → ${dest}`);
       await moveOne(src, dest);
     }
+  } catch (error) {
+    warnIfPartial(changed, 'mv');
+    throw error;
   } finally {
     await clear(changed);
   }
@@ -106,6 +117,9 @@ export const rm = async (client, bucketName, [key], clear = clearCdn) => {
       console.log(`Removing ${key}`);
       await removeOne(key);
     }
+  } catch (error) {
+    warnIfPartial(removed, 'rm');
+    throw error;
   } finally {
     await clear(removed);
   }
