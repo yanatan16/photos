@@ -18,15 +18,29 @@ test('invalidationPaths lists each path once', () => {
   assert.deepEqual(invalidationPaths(['a/x.jpg', 'a/x.jpg']), ['/a/x.jpg']);
 });
 
-test('invalidationPaths keeps 1,000 paths as they are', () => {
-  assert.equal(invalidationPaths(manyKeys('a', 1000)).length, 1000);
+test('invalidationPaths keeps 10 paths in an album exact', () => {
+  assert.deepEqual(invalidationPaths(manyKeys('a', 10)), manyKeys('/a', 10));
 });
 
-test('invalidationPaths sends one wildcard per album above 1,000 paths', () => {
+test('invalidationPaths collapses an album with 11 paths to one wildcard', () => {
+  assert.deepEqual(invalidationPaths(manyKeys('a b', 11)), ['/a%20b/*']);
+});
+
+// The limit is on distinct paths, so repeats do not push an album over it.
+test('invalidationPaths counts each path in an album once', () => {
+  assert.equal(invalidationPaths([...manyKeys('a', 10), ...manyKeys('a', 10)]).length, 10);
+});
+
+test('invalidationPaths decides album by album', () => {
   assert.deepEqual(
-    invalidationPaths([...manyKeys('a b', 600), ...manyKeys('c', 401)]),
-    ['/a%20b/*', '/c/*'],
+    invalidationPaths([...manyKeys('big', 8), 'small/x.jpg', ...manyKeys('big/.web', 8)]),
+    ['/big/*', '/small/x.jpg'],
   );
+});
+
+test('invalidationPaths keeps keys with no folder exact', () => {
+  const rootKeys = Array.from({ length: 11 }, (_, i) => `${i}.json`);
+  assert.deepEqual(invalidationPaths(rootKeys), rootKeys.map(key => `/${key}`));
 });
 
 test('clearCdn invalidates the paths on the distribution', async () => {

@@ -2,18 +2,25 @@ import { randomUUID } from 'crypto';
 import { CreateInvalidationCommand } from '@aws-sdk/client-cloudfront';
 import { createCloudFrontClient } from './s3client.js';
 
-// Above this, one wildcard per album is sent instead of every path.
-const MAX_PATHS = 1000;
+// Past this many paths in one album, its wildcard is sent instead. CloudFront
+// bills a wildcard as one path, and refilling an album's cache is harmless.
+const MAX_ALBUM_PATHS = 10;
 
 // encodeURI, because CloudFront matches the path as a browser requests it.
 const toPath = (key) => encodeURI(`/${key}`);
 
-const albumWildcard = (key) =>
-  (key.includes('/') ? `/${encodeURI(key.split('/')[0])}/*` : toPath(key));
+// null for a root key, which has no folder to collapse into.
+const albumOf = (key) => (key.includes('/') ? key.split('/')[0] : null);
 
 export const invalidationPaths = (keys) => {
-  const paths = [...new Set(keys.map(toPath))];
-  return paths.length > MAX_PATHS ? [...new Set(keys.map(albumWildcard))] : paths;
+  const pathsByAlbum = new Map();
+  for (const key of keys) {
+    const album = albumOf(key);
+    pathsByAlbum.set(album, (pathsByAlbum.get(album) ?? new Set()).add(toPath(key)));
+  }
+
+  return [...pathsByAlbum].flatMap(([album, paths]) =>
+    (album !== null && paths.size > MAX_ALBUM_PATHS ? [`${toPath(album)}/*`] : [...paths]));
 };
 
 // Never throws: by the time the cache is cleared the change in the bucket is

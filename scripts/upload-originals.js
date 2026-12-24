@@ -1,10 +1,13 @@
 import { createReadStream, statSync } from 'fs';
 import { basename } from 'path';
+import { pathToFileURL } from 'url';
 import { createS3Client, getBucketName } from './s3client.js';
 import { mapWithConcurrency, parseConcurrencyFlag } from './concurrency.js';
 import { createProgressDisplay } from './progress.js';
 import { uploadToS3, contentTypeFor } from './upload.js';
 import { createPendingQueue } from './pendingOriginals.js';
+import { listAlbumKeys } from './s3list.js';
+import { clearCdn } from './cdn.js';
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -21,6 +24,20 @@ const sizeOf = (path) => {
   } catch {
     return null;
   }
+};
+
+// ── CDN ───────────────────────────────────────────────────────────────────────
+
+// Only an original that overwrote one can have a stale copy in the CDN, and
+// clearing first-time uploads would spend billed invalidation paths on nothing.
+export const replacedKeys = (uploadedKeys, presentKeys) =>
+  uploadedKeys.filter(key => presentKeys.has(key));
+
+// Has to run before the uploads, after which every key exists.
+const listPresentKeys = async (client, bucketName, keys) => {
+  const albums = [...new Set(keys.map(key => key.split('/')[0]))];
+  const listings = await Promise.all(albums.map(album => listAlbumKeys(client, bucketName, album)));
+  return new Set(listings.flatMap(listing => [...listing]));
 };
 
 // ── main ──────────────────────────────────────────────────────────────────────
@@ -62,6 +79,11 @@ const run = async () => {
     totalBytes: size,
   }));
 
+  const presentKeys = await listPresentKeys(client, bucketName, items.map(item => item.key));
+  // Noted as each transfer lands: a task can still fail afterwards, on the
+  // queue write, with the object already replaced.
+  const uploadedKeys = [];
+
   const display = createProgressDisplay({
     label: `Uploading ${items.length} original(s)`,
     items,
@@ -86,6 +108,8 @@ const run = async () => {
           },
         });
 
+        uploadedKeys.push(item.key);
+
         // Removed one at a time as each lands, so Ctrl-C leaves an accurate
         // manifest and a re-run resumes instead of restarting.
         try {
@@ -106,6 +130,8 @@ const run = async () => {
     display.stop();
   }
 
+  await clearCdn(replacedKeys(uploadedKeys, presentKeys));
+
   const failures = results.filter(result => result.error);
   console.log(`\n${results.length - failures.length}/${results.length} original(s) uploaded.`);
   console.log(`${queue.load().length} still pending.`);
@@ -121,7 +147,11 @@ const run = async () => {
 
 // ── entry point ───────────────────────────────────────────────────────────────
 
-run().catch(error => {
-  console.error('Error:', error.message);
-  process.exit(1);
-});
+const isEntryPoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isEntryPoint) {
+  run().catch(error => {
+    console.error('Error:', error.message);
+    process.exit(1);
+  });
+}
