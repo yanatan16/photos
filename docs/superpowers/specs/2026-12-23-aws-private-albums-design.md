@@ -159,10 +159,15 @@ npm run upload:originals                               # drains public + private
 npm run client -- list                                 # names, links, counts, status
 npm run client -- password "Smith Family"              # new password, printed once
 npm run client -- rm "Smith Family"                    # asks for confirmation
+npm run client -- rm "Smith Family" DSCF0123.jpg       # removes one photo
+npm run client -- check "Smith Family"                 # live access checks
 ```
 
-- Uploading again to the same private name adds photos and keeps its link and
-  password. The slug derived from the name identifies the album.
+- Album names must be unique; the slug derived from the name identifies the album.
+  `--private` with an existing name is refused, so two clients called "Smith
+  Family" can never share a gallery by accident. Adding photos to an existing
+  album takes an explicit `--add`, which keeps its link and password **(call)**.
+  A re-run to finish a partly failed upload also uses `--add`; the error says so.
 - Passwords are generated, readable and strong (four or more random words). Only
   the hash is stored, so a lost password is replaced, not recovered **(call)**.
 - A new password blocks new entry at once; existing cookies last up to 7 days.
@@ -170,6 +175,12 @@ npm run client -- rm "Smith Family"                    # asks for confirmation
   an error.
 - `upload` rejects raw files, as now.
 - Pending-original entries gain a destination; old entries mean public.
+- A private original whose local file has moved stays queued and is reported as an
+  error, unlike public ones, which are dropped. Fix it by re-uploading that photo
+  with `--add`, or removing it from the album **(call)**.
+- Completeness is judged by comparing `album.json` with the originals in S3, never
+  by the queue being empty. An incomplete zip is never offered. Adding or removing
+  a photo invalidates the zip and triggers a rebuild once complete.
 - When an album's last original lands, `upload:originals` starts a Lambda that
   streams the originals into an uncompressed zip in S3 and records it in
   `album.json`. It must handle zips over 4 GB. Failure leaves single downloads
@@ -184,23 +195,32 @@ infrastructure, build photo metadata from the public bucket, build and publish
 the site, invalidate, smoke test, then notify the blog as today. Pull requests
 run tests and `cdk synth` only, with no AWS access.
 
-The OIDC role trusts only this repo's `main` branch. The job must never list or
-read the private bucket or print its contents, and the site-publishing steps have
-no permission on it.
+The OIDC role trusts only this repo's `main` branch. Infrastructure and site
+publishing use separate roles. Neither has direct permission on private photos,
+and no step lists, reads or prints them. This prevents accidents and log leaks. It
+is not a barrier against someone who can push to `main`: they could change the
+infrastructure itself, as on any CDK-deployed site **(call)**. Protect the GitHub
+account and `main` accordingly.
 
 ### Moving over
 
 1. Jon creates the account; bootstrap CDK; run the one-time setup.
-2. Deploy with the CloudFront address. Copy R2 to S3 with a re-runnable script
-   and verify counts and sizes.
+2. Freeze public uploads and publishing, ideally for less than a day **(call)**.
+   Disable the Pages workflow before merging, since `base: '/'` would break the
+   current address; its last build stays live. Merge, which deploys to the
+   CloudFront address. Copy R2 to S3 with a re-runnable script and verify counts
+   and sizes.
 3. Compare generated `photos.json` from both sources: identical apart from host.
 4. Test public pages and a private test album there.
-5. Re-run the copy, then switch `photos.joneisen.me` from R2 to CloudFront. The
+5. Confirm the copy is still complete, then switch `photos.joneisen.me` from R2 to CloudFront. The
    certificate is validated beforehand through DNS. Expect a few minutes when
    images may not load.
 6. Turn on the `joneisen.me/photos` redirect. Check an old album link, an old
    image URL and the blog's sync.
-7. Keep R2 and the Pages site untouched for 30 days, for rollback. Jon deletes them.
+7. End the freeze. Keep R2 and the Pages site untouched for 30 days, for rollback.
+   Rolling back restores the site as it was at cutover: later public changes would
+   need re-uploading, and client links would stop working until AWS is back
+   **(call)**. Jon deletes the old copies.
 
 Cloudflare changes are Jon's steps, with exact instructions supplied.
 
@@ -209,11 +229,14 @@ Cloudflare changes are Jon's steps, with exact instructions supplied.
 - Unit tests (`node --test`, matching the repo) for keys, slugs, reserved names,
   password handling, manifest building and queue compatibility.
 - CDK assertions: buckets block public access, `/p/*` requires a signed cookie,
-  CloudFront cannot read `access/*`, the deploy role cannot read private photos.
-- Live smoke test: public pages and an existing image load; a private file without
-  a cookie is refused; album A's cookie does not open album B; a private bucket
-  URL is refused directly.
-- A check that a private album's name appears nowhere in the build output.
+  CloudFront cannot read `access/*`, neither CI role has a direct grant on private
+  photos.
+- CI smoke test, using no private data: public pages and an existing image load; a
+  made-up `/p/` path without a cookie is refused.
+- `client check`, run by Jon locally: the album's files are refused without a
+  cookie and open with one; that cookie does not open another album (it creates and
+  removes a throwaway one); the direct bucket URL is refused; the live public site
+  does not contain the album's name or id.
 
 ## Later: payments
 
