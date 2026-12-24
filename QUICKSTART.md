@@ -1,110 +1,63 @@
 # Quick Start Guide
 
-## First Time Setup
+Day-to-day use. For setting up AWS and GitHub from nothing, see `README.md`.
 
-### 1. Set up R2 Bucket
-
-1. Create a Cloudflare R2 bucket
-2. Enable public access on the bucket
-3. Create an API token with read permissions
-4. Note your:
-   - Account ID
-   - Access Key ID
-   - Secret Access Key
-   - Bucket name
-   - Public URL
-
-### 2. Local Development
+## Once per machine
 
 ```bash
-# Install dependencies
 npm install
+cp .env.example .env    # then fill it in
+```
 
-# Create .env file
-cp .env.example .env
+## Put photos on the site
 
-# Edit .env with your R2 credentials
-# Then fetch photos
-npm run build:photos
+```bash
+aws sso login --profile personal
+npm run upload -- 2026-fall-portraits ~/Export/fall
+npm run upload:originals            # later, on fast wifi
+```
 
-# Start dev server
+The album is live as soon as `upload` finishes. There is nothing to deploy.
+
+## Change what is there
+
+```bash
+npm run favorite -- <album> <file>
+npm run set-cover -- <album> <file>
+npm run s3 -- ls <album>/
+npm run s3 -- mv <old-album> <new-album>
+```
+
+Or run `npm run dev` and use the buttons in the photo viewer. **They change the
+live site**, deletes included.
+
+## Change the code
+
+```bash
+npm test
 npm run dev
 ```
 
-### 3. Deploy to GitHub Pages
-
-```bash
-# Create GitHub repository
-gh repo create photos.joneisen.me --public --source=. --remote=origin
-
-# Add GitHub secrets (do this via GitHub UI or CLI)
-gh secret set R2_ACCOUNT_ID
-gh secret set R2_ACCESS_KEY_ID
-gh secret set R2_SECRET_ACCESS_KEY
-gh secret set R2_BUCKET_NAME
-gh secret set R2_PUBLIC_URL
-
-# Push to GitHub
-git branch -M main
-git commit -m "Initial commit
-
-Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
-git push -u origin main
-```
-
-### 4. Enable GitHub Pages
-
-1. Go to repository Settings > Pages
-2. Source: GitHub Actions
-3. Wait for the workflow to complete
-4. Visit your site at `https://yourusername.github.io/photos.joneisen.me/`
-
-## Adding Photos
-
-1. Upload photos to R2 in folders:
-   ```
-   my-bucket/
-     ├── album-name-1/
-     │   ├── photo1.jpg
-     │   └── photo2.jpg
-     └── album-name-2/
-         └── photo3.jpg
-   ```
-
-2. Trigger rebuild:
-   - Push any change to `main` branch, OR
-   - Go to Actions > Build and Deploy > Run workflow
-
-## Testing Locally
-
-```bash
-# Fetch latest photos from R2
-npm run build:photos
-
-# Start dev server
-npm run dev
-
-# Build for production
-npm run build
-
-# Preview production build
-npm run preview
-```
+Pushing to `main` deploys.
 
 ## Troubleshooting
 
-### Build fails in GitHub Actions
-- Check that all secrets are set correctly
-- Verify R2 credentials have read access
-- Check GitHub Actions logs for specific errors
+### "Could not check the signed-in AWS account"
+Run `aws sso login --profile personal`.
 
-### Photos not showing up
-- Verify photos are in folders (not root of bucket)
-- Check R2 bucket has public access enabled
-- Confirm R2_PUBLIC_URL is correct
-- Run `npm run build:photos` and check `src/data/photos.json`
+### "Refusing to continue: signed in to AWS account ..."
+Check `AWS_PROFILE` and `AWS_ACCOUNT_ID` in `.env`.
 
-### Site not loading on GitHub Pages
-- Verify GitHub Pages is enabled (Settings > Pages)
-- Check that `base` in `vite.config.js` matches your repository name
-- Wait a few minutes after deployment completes
+### A change is saved but not on the site
+Run `npm run publish`, then reload the page.
+
+### `upload` says "Not publishing"
+It prints why: usually re-run the same command, or `npm run process` for missing
+camera details.
+
+### The blog does not show a new album
+Check `gh auth status`. The blog also syncs once a day.
+
+### Deploy fails
+Read the failed job in the Actions tab. For a smoke test failure, run
+`node scripts/smoke-test.js https://<distribution domain>` to see which check.

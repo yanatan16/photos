@@ -6,7 +6,18 @@ export const albumSlugFromKey = (key) => key.split('/')[0];
 
 export const filenameFromKey = (key) => key.split('/').slice(1).join('/');
 
-export const favoriteKeyFromUrl = (url) => new URL(url).pathname.replace(/^\/+/, '');
+// Only whole escapes are decoded: names are not encoded in the album list, so
+// one with a bare % reaches here as it is, and decoding it would throw.
+const decodePath = (path) => path.replace(/(?:%[0-9a-f]{2})+/gi, (escapes) => {
+  try {
+    return decodeURIComponent(escapes);
+  } catch {
+    return escapes;
+  }
+});
+
+// The key as S3 and favorites.json have it, with a space as a space.
+export const favoriteKeyFromUrl = (url) => decodePath(new URL(url).pathname).replace(/^\/+/, '');
 
 export const toggleFavorite = (favorites, key) => {
   if (favorites.includes(key)) {

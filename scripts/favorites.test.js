@@ -56,3 +56,16 @@ test('favoriteKeyFromUrl strips origin and leading slash', () => {
 test('favoriteKeyFromUrl handles nested paths', () => {
   assert.equal(favoriteKeyFromUrl('https://x.example/a-b/c/d.jpg'), 'a-b/c/d.jpg');
 });
+
+test('favoriteKeyFromUrl gives the name as stored, with its space', () => {
+  for (const name of ['DSCF4036 1.jpg', 'DSCF4036%201.jpg']) {
+    assert.equal(favoriteKeyFromUrl(`https://x.example/ute-100-2026/${name}`), 'ute-100-2026/DSCF4036 1.jpg');
+  }
+  assert.equal(favoriteKeyFromUrl('https://x.example/italy/café.jpg'), 'italy/café.jpg');
+});
+
+test('favoriteKeyFromUrl leaves a bare % alone', () => {
+  assert.equal(favoriteKeyFromUrl('https://x.example/italy/100%.jpg'), 'italy/100%.jpg');
+  assert.equal(favoriteKeyFromUrl('https://x.example/italy/100% 1.jpg'), 'italy/100% 1.jpg');
+  assert.equal(favoriteKeyFromUrl('https://x.example/italy/a%ff.jpg'), 'italy/a%ff.jpg');
+});

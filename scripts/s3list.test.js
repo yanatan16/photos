@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listAllObjects, listAlbumKeys } from './r2list.js';
+import { listAllObjects, listAlbumKeys } from './s3list.js';
 
 // Records every command input it is handed, and replays `pages` in order —
 // enough to assert both the request shape and the pagination loop.
@@ -48,7 +48,7 @@ test('listAllObjects omits the prefix when none is given', async () => {
 });
 
 test('listAllObjects treats an empty prefix as no prefix', async () => {
-  // `r2 ls` with no argument passes '', and the copy it replaces guarded
+  // `s3 ls` with no argument passes '', and the copy it replaces guarded
   // against sending `Prefix: ''` to S3. Keep that guard.
   const client = stubClient([{ Contents: [] }]);
 

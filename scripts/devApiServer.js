@@ -2,6 +2,7 @@ import { loadFavorites, saveFavorites } from './favoritesStore.js';
 import { toggleFavorite, albumSlugFromKey, filenameFromKey } from './favorites.js';
 import { loadCovers, saveCovers } from './coversStore.js';
 import { deletePhoto } from './deletePhoto.js';
+import { publishList, publishedMessage } from './publishList.js';
 
 const readBody = (req) => new Promise((resolve, reject) => {
   let data = '';
@@ -29,14 +30,26 @@ const readKey = async (req) => {
   return key;
 };
 
+// Publishing takes seconds, so the click is answered first. There is no one
+// left to tell how it went but the terminal.
+const publishInBackground = async () => {
+  try {
+    console.log(publishedMessage(await publishList()));
+  } catch (error) {
+    console.error(`Saved, but not live yet: ${error.message}\nRun \`npm run publish\` to try again.`);
+  }
+};
+
 // Wrap a POST handler that needs a `key`: parses body, 400s on missing key,
-// 500s on throw. `handler(key)` returns the JSON response body.
+// 500s on throw. `handler(key)` returns the JSON response body. Every such
+// handler changes what the site shows, so success is followed by a publish.
 const postWithKey = (handler) => async (req, res, next) => {
   if (req.method !== 'POST') { next(); return; }
   try {
     const key = await readKey(req);
     if (!key) { sendJson(res, 400, { error: 'Missing key' }); return; }
     sendJson(res, 200, await handler(key));
+    publishInBackground();
   } catch (err) {
     sendJson(res, 500, { error: err.message });
   }

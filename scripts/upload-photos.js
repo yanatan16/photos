@@ -1,17 +1,18 @@
 import { readFile } from 'fs/promises';
 import { basename, resolve } from 'path';
-import { createS3Client, getBucketName } from './r2client.js';
+import { createS3Client, getBucketName } from './s3client.js';
 import { mapWithConcurrency, parseConcurrencyFlag } from './concurrency.js';
 import { createProgressDisplay } from './progress.js';
 import { makeThumbnail, makeWebSized } from './derivatives.js';
-import { uploadToR2 } from './upload.js';
-import { thumbnailKey, webKey } from './keys.js';
+import { uploadToS3 } from './upload.js';
+import { thumbnailKey, webKey, logicalPhotoKeys, assertAlbumSlug } from './keys.js';
+import { clearCdn } from './cdn.js';
 import { createPendingQueue } from './pendingOriginals.js';
-import { listAlbumKeys } from './r2list.js';
+import { listAlbumKeys } from './s3list.js';
 import { withRetry } from './retry.js';
 import { parseExif } from './exif.js';
 import { loadExifCache, saveExifCache } from './exifStore.js';
-import { triggerDeploy, WORKFLOW_FILE } from './deploy.js';
+import { publishAfterChange } from './publishList.js';
 import {
   expandPaths,
   partitionCandidates,
@@ -79,7 +80,7 @@ const uploadPhoto = async (client, bucketName, item, hooks) => {
   hooks.onNote('uploading');
 
   const track = createByteTracker(hooks.onProgress);
-  const send = (which, key, body) => uploadToR2(client, bucketName, {
+  const send = (which, key, body) => uploadToS3(client, bucketName, {
     key,
     contentType: 'image/jpeg',
     createBody: () => body,
@@ -105,7 +106,7 @@ const uploadPhoto = async (client, bucketName, item, hooks) => {
 
 // ── EXIF cache ────────────────────────────────────────────────────────────────
 
-// Only photos that actually landed in R2. One whose upload failed has nothing
+// Only photos that actually landed in S3. One whose upload failed has nothing
 // there to describe, and caching it would make process.js treat the retry as
 // already done.
 export const exifFromResults = (results) =>
@@ -128,7 +129,7 @@ const cacheExif = async (exifByKey) => {
     console.log(`EXIF cached for ${count} photo(s).`);
     return true;
   } catch (error) {
-    // The photos are already in R2, so this is not worth failing the upload
+    // The photos are already in S3, so this is not worth failing the upload
     // over — process.js exists to backfill exactly this.
     console.error(`\nEXIF cache not saved: ${error.message}`);
     console.error('The photos uploaded fine — run `npm run process` to backfill their EXIF.');
@@ -137,38 +138,65 @@ const cacheExif = async (exifByKey) => {
   }
 };
 
-// ── deploy ────────────────────────────────────────────────────────────────────
+// ── publish ───────────────────────────────────────────────────────────────────
 
-// Publishing an incomplete album, or one whose EXIF never reached the cache,
-// puts a visibly wrong album on the site: without EXIF, fetch-photos.js dates
-// every photo from R2's LastModified, which mis-sorts the album and can hand it
-// the wrong cover. Both are worth holding the deploy back for.
-export const deploySkipReason = ({ failureCount, exifSaved }) => {
+// Publishing an incomplete album, or one with photos the EXIF cache does not
+// cover, puts a visibly wrong album on the site: without EXIF, the album list
+// dates a photo from S3's LastModified, which mis-sorts the album and can hand
+// it the wrong cover.
+//
+// The whole album is checked, not just this run's photos: an earlier run that
+// was interrupted, or could not save the cache, leaves photos behind that this
+// run skips.
+export const publishSkipReason = ({ failureCount, exifSaved = true, presentKeys, exifCache, checkError }) => {
+  const reasons = [];
+
   if (failureCount > 0) {
-    return `${failureCount} photo(s) failed.\nRe-run the same command to retry just those.`;
+    reasons.push(`${failureCount} photo(s) failed.\nRe-run the same command to retry just those.`);
   }
 
-  if (!exifSaved) {
-    return 'EXIF was not cached, so the album would publish with upload-time dates.'
-      + '\nRun `npm run process`, then re-run this command.';
+  if (checkError) {
+    reasons.push(`Could not check this album's camera details: ${checkError.message}`
+      + '\nRe-run this command to check again.');
+  } else {
+    // An empty entry counts: it records a photo that has no EXIF to find.
+    const missing = [...logicalPhotoKeys([...presentKeys])]
+      .filter(key => exifCache[key] === undefined).length;
+
+    if (missing > 0) {
+      reasons.push(`${missing} photo(s) in this album lack camera details, so it would publish with upload-time dates.`
+        + '\nRun `npm run process`, which saves them and then publishes.');
+    } else if (!exifSaved) {
+      // Every photo has an entry, but a re-uploaded one may have an old one.
+      reasons.push('EXIF was not cached for this run.\nRe-run this command once S3 is reachable.');
+    }
   }
 
-  return null;
+  return reasons.length > 0 ? reasons.join('\n') : null;
 };
 
-const deploy = async () => {
+export const publishIfComplete = async ({ listKeys, loadCache, publish = publishAfterChange, ...outcome }) => {
+  let check;
   try {
-    console.log(`\nTriggering ${WORKFLOW_FILE}...`);
-    console.log(`  ${await triggerDeploy()}`);
-  } catch (error) {
-    console.error(`\nDeploy not triggered: ${error.message}`);
-    process.exitCode = 1;
+    const [presentKeys, exifCache] = await Promise.all([listKeys(), loadCache()]);
+    check = { presentKeys, exifCache };
+  } catch (checkError) {
+    check = { checkError };
   }
+
+  const skip = publishSkipReason({ ...outcome, ...check });
+  if (skip) {
+    console.error(`\nNot publishing: ${skip}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  await publish();
 };
 
 // ── selection ─────────────────────────────────────────────────────────────────
 
-// Which candidates R2 does not already have (or has queued locally). `--force`
+// Which candidates S3 does not already have (or has queued locally). `--force`
 // skips the listing entirely rather than listing and ignoring the result —
 // the filter is the listing's only consumer.
 const selectPending = async (client, bucketName, folder, candidates, queuedKeys, force) => {
@@ -187,7 +215,11 @@ const selectPending = async (client, bucketName, folder, candidates, queuedKeys,
 // ── main ──────────────────────────────────────────────────────────────────────
 
 const run = async () => {
-  const { folder, paths, concurrency, force, deploy: shouldDeploy } = parseArgs(process.argv.slice(2));
+  const { folder, paths, concurrency, force, deploy } = parseArgs(process.argv.slice(2));
+  // Still accepted so that old habits and shell history keep working.
+  if (deploy) console.log('--deploy is no longer needed: uploads publish on their own.');
+
+  assertAlbumSlug(folder);
 
   const { files: foundFiles, skipped } = partitionCandidates(expandPaths(paths));
   for (const note of skipped) console.warn(`Skipped: ${note}`);
@@ -205,7 +237,7 @@ const run = async () => {
   assertNoKeyCollisions(candidates);
   console.log(`${candidates.length} photo(s) found.`);
 
-  // No deploy here: the paths matched nothing at all, which is a typo far more
+  // No publish here: the paths matched nothing at all, which is a typo far more
   // often than it is an instruction to publish.
   if (candidates.length === 0) {
     console.log('No photos found.');
@@ -215,18 +247,24 @@ const run = async () => {
   const client = createS3Client();
   const bucketName = getBucketName();
 
+  const publishAlbum = (outcome) => publishIfComplete({
+    ...outcome,
+    listKeys: () => listAlbumKeys(client, bucketName, folder),
+    loadCache: () => loadExifCache(),
+  });
+
   // Built up front — a local file read with no network cost — so selectPending
-  // can treat a queued original as accounted-for even though it hasn't hit R2.
+  // can treat a queued original as accounted-for even though it hasn't hit S3.
   const queue = createPendingQueue();
   const queuedKeys = new Set(queue.load().map(entry => entry.key));
 
   const pending = await selectPending(client, bucketName, folder, candidates, queuedKeys, force);
   if (pending.length === 0) {
     console.log('Everything is already uploaded.');
-    // Still deploys: asking for one explicitly and getting nothing because a
-    // previous run already did the uploading is the case where you most want
-    // to re-publish without --force faking new work.
-    if (shouldDeploy) await deploy();
+    // Still publishes: a previous run may have uploaded everything and then
+    // failed to publish, and re-running the command should put that right
+    // without --force faking new work.
+    await publishAlbum({ failureCount: 0 });
     return;
   }
 
@@ -258,7 +296,7 @@ const run = async () => {
           onProgress: (loaded) => display.updateTask(item.id, loaded),
         });
         // Queued only after both derivatives land. A photo whose images failed
-        // is one to re-run whole, not one to leave queued with nothing in R2.
+        // is one to re-run whole, not one to leave queued with nothing in S3.
         await queue.add({ localPath: resolve(item.filePath), key: item.key });
       } catch (error) {
         display.finishTask(item.id, { error });
@@ -270,6 +308,14 @@ const run = async () => {
     });
   } finally {
     display.stop();
+  }
+
+  // Without --force only incomplete photos are sent. One that has just one of its
+  // derivatives has both sent again, but from the same photo, so an old copy in
+  // the CDN does no harm. Failed photos are included because one of their
+  // derivatives may have been replaced before the failure.
+  if (force) {
+    await clearCdn(items.flatMap(item => [thumbnailKey(item.key), webKey(item.key)]));
   }
 
   const failures = results.filter(result => result.error);
@@ -287,15 +333,7 @@ const run = async () => {
     process.exitCode = 1;
   }
 
-  if (!shouldDeploy) return;
-
-  const skip = deploySkipReason({ failureCount: failures.length, exifSaved });
-  if (skip) {
-    console.error(`\nSkipping --deploy: ${skip}`);
-    return;
-  }
-
-  await deploy();
+  await publishAlbum({ failureCount: failures.length, exifSaved });
 };
 
 const isEntryPoint = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;

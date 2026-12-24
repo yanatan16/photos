@@ -11,6 +11,18 @@ const derivedKey = (dir) => (key) => {
   return [...parts, dir, filename].join('/');
 };
 
+// Top-level paths the site itself uses; an album with one of these names would
+// collide with them.
+export const RESERVED_SLUGS = new Set(['client', 'api', 'p', 'assets', 'data']);
+
+// Takes an album or a key: what matters is the top-level folder it lands in.
+export const assertAlbumSlug = (slug) => {
+  const [top] = slug.split('/').filter(Boolean);
+  if (RESERVED_SLUGS.has(top)) {
+    throw new Error(`"${top}" is a reserved name and cannot be used for an album.`);
+  }
+};
+
 export const thumbnailKey = derivedKey(THUMBNAIL_DIR);
 export const webKey = derivedKey(WEB_DIR);
 

@@ -94,7 +94,7 @@ export const partitionCandidates = (entries) => {
 // be redone, so the bar for skipping work is higher than the bar for showing
 // a photo.
 //
-// The original is "accounted for" if it is already sitting in R2 *or* it is
+// The original is "accounted for" if it is already sitting in S3 *or* it is
 // still in the local pending queue. Both derivatives land before the queue
 // write (see uploadPhoto in upload-photos.js), so a run interrupted between
 // the web upload landing and the queue write leaves both derivatives present
@@ -108,7 +108,7 @@ export const needsUpload = (presentKeys, queuedKeys, key) =>
 
 // ── collisions ────────────────────────────────────────────────────────────────
 
-// The R2 key comes from the basename, so two directories holding the same
+// The S3 key comes from the basename, so two directories holding the same
 // filename both claim one key and the second upload silently destroys the
 // first. Worse, the next run then sees the key as present and reports both
 // photos as already uploaded. Refuse the whole batch instead.
@@ -126,7 +126,7 @@ export const assertNoKeyCollisions = (candidates) => {
 
   if (collisions.length > 0) {
     throw new Error(
-      `${collisions.length} filename collision(s) — these would overwrite each other in R2:\n` +
+      `${collisions.length} filename collision(s) — these would overwrite each other in S3:\n` +
       `${collisions.join('\n')}\n` +
       'Rename the files or upload the folders to separate albums.'
     );

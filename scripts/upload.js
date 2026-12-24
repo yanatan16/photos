@@ -25,16 +25,17 @@ export const contentTypeFor = (filePath) =>
 
 // createBody is a factory, not a value, because a read stream cannot be replayed
 // once consumed — a retry that reused one would silently upload a zero-byte
-// object. Buffer callers can safely return the same buffer every time.
-export const uploadToR2 = (client, bucketName, { key, contentType, createBody }, hooks = {}) =>
-  withRetry(() => {
+// object. Buffer callers can safely return the same buffer every time. It may be
+// async, for a stream that has to be requested first.
+export const uploadToS3 = (client, bucketName, { key, contentType, createBody }, hooks = {}) =>
+  withRetry(async () => {
     hooks.onAttemptStart?.();
 
     const upload = new Upload({
       client,
-      params: { Bucket: bucketName, Key: key, Body: createBody(), ContentType: contentType },
+      params: { Bucket: bucketName, Key: key, Body: await createBody(), ContentType: contentType },
     });
 
     upload.on('httpUploadProgress', ({ loaded }) => hooks.onProgress?.(loaded ?? 0));
     return upload.done();
-  }, { onRetry: hooks.onRetry });
+  }, { ...hooks.retry, onRetry: hooks.onRetry });

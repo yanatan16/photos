@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { thumbnailKey, webKey, originalKey, logicalPhotoKeys } from './keys.js';
+import {
+  thumbnailKey, webKey, originalKey, logicalPhotoKeys, RESERVED_SLUGS, assertAlbumSlug,
+} from './keys.js';
 
 test('thumbnailKey inserts .thumbnails before the filename', () => {
   assert.equal(thumbnailKey('2025-italy/a.jpg'), '2025-italy/.thumbnails/a.jpg');
@@ -77,4 +79,24 @@ test('logicalPhotoKeys accepts every image extension the bucket may contain', ()
     'a/p.webp', 'a/p.avif', 'a/p.heic', 'a/p.heif', 'a/p.tif', 'a/p.tiff',
   ]);
   assert.equal(keys.size, 10);
+});
+
+// ── album slugs ───────────────────────────────────────────────────────────────
+
+test('assertAlbumSlug refuses every reserved slug', () => {
+  for (const s of ['client', 'api', 'p', 'assets', 'data']) assert.throws(() => assertAlbumSlug(s), /reserved/);
+});
+
+test('assertAlbumSlug refuses a path inside a reserved slug', () => {
+  assert.throws(() => assertAlbumSlug('assets/a.jpg'), /reserved/);
+  assert.throws(() => assertAlbumSlug('/data/'), /reserved/);
+});
+
+test('assertAlbumSlug accepts a normal slug', () => {
+  assert.doesNotThrow(() => assertAlbumSlug('2026-italy'));
+  assert.doesNotThrow(() => assertAlbumSlug('clients-day'));
+});
+
+test('RESERVED_SLUGS holds exactly the reserved names', () => {
+  assert.deepEqual([...RESERVED_SLUGS].sort(), ['api', 'assets', 'client', 'data', 'p']);
 });

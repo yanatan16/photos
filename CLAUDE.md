@@ -5,16 +5,38 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-npm run dev              # Start local dev server (Vite)
-npm run upload           # <album> <paths...> — files or folders; skips photos already in R2
+npm run dev              # Local dev server (Vite). Its buttons edit the REAL bucket (below)
+npm test                 # Unit tests (node --test)
+npm test --prefix infra  # CDK tests (jest)
+npm run upload           # <album> <paths...> — files or folders; skips photos already in S3
 npm run upload:originals # Drain queued full-size originals (run on fast wifi)
-npm run publish          # Trigger the GitHub Pages deploy workflow (needs `gh`)
-npm run process          # Backfill derivatives/EXIF for photos already in R2
-npm run build:photos     # Fetch photo metadata from R2 → src/data/photos.json
-npm run build:site       # Compile React app with Vite → dist/
-npm run build            # Run both build steps (required before preview/deploy)
-npm run preview          # Preview production build locally
+npm run publish          # Rebuild the live album list in S3. No deploy
+npm run process          # Backfill derivatives/EXIF for photos already in S3, then publish
+npm run favorite         # -- <album> <file>: toggle a favorite, then publish
+npm run set-cover        # -- <album> <file>: then publish
+npm run set-lens         # -- <album> <file> "<lens>": omit the lens to clear it
+npm run s3               # -- ls [prefix] | mv <src> <dest> | rm <key>
+npm run build:photos     # Album list → src/data/photos.json only; the live site is untouched
+npm run build            # Compile React app with Vite → dist/ (same as build:site)
+npm run preview          # Preview the production build locally
 ```
+
+`npm run migrate:copy` and `migrate:compare` copy the old Cloudflare R2 bucket to
+S3 and go away with R2. From the first copy until cutover, nothing here that
+writes to S3 may be run except `migrate:copy` and `publish` (README, "Copying the
+photos from R2"). `PHOTOS_PUBLIC_URL` is the CloudFront address until cutover, then
+`https://photos.joneisen.me`; every publish prints the host it used.
+
+Note it is `npm run publish`: bare `npm publish` is npm's registry command, not
+this script.
+
+### Photos need no deploy
+
+Photos and the album list are live data in S3. `upload`, `process`, `favorite`,
+`set-cover`, `set-lens`, `s3 mv`/`rm` and the dev buttons publish the list
+themselves, then ask the blog to sync through `gh` (a failure only warns).
+`upload` does not publish if a photo failed or the album lacks EXIF, and
+`process` does not if any photo failed. GitHub Actions runs for code changes only.
 
 ### Passing flags
 
@@ -26,48 +48,92 @@ npm run upload --force album ~/Export      # WRONG — npm eats --force, this is
 npm run upload -- --force album ~/Export   # right
 ```
 
-`upload` takes `--force` (re-upload photos already in R2), `--concurrency N`, and
-`--deploy` (trigger the Pages workflow when the upload finishes). `--deploy` is
-skipped if any photo failed, but still fires when everything was already
-uploaded — so a forgotten deploy can be re-run without `--force`.
+`upload` takes `--force` (re-upload photos already in S3) and `--concurrency N`.
+`--deploy` is still accepted but does nothing.
 
-`npm run publish` triggers the same workflow on its own, e.g. after `favorite`,
-`set-cover`, or `r2 mv`. Note it is `npm run publish`: bare `npm publish` is
-npm's registry command, not this script.
+### AWS account
 
-Local dev requires `.env` with R2 credentials (see `.env.example`). Run `build:photos` first to generate `src/data/photos.json` before starting dev server.
+Scripts read `.env` (see `.env.example`) and sign in with
+`aws sso login --profile personal`. They refuse to run unless the signed-in
+account is `AWS_ACCOUNT_ID`. CDK and any hand deploy need `--profile personal`:
+the `default` profile is a different account.
+
+```bash
+cd infra && npx cdk diff PhotosSite --profile personal
+cd infra && npx cdk deploy PhotosSite --profile personal
+```
+
+### `npm run dev` edits the real bucket
+
+The dev server takes the album list from `PHOTOS_PUBLIC_URL` (it proxies
+`/data`). Its favorite, cover and delete buttons in the photo viewer
+(`scripts/devApiServer.js`) change the real S3 bucket and publish at once. There
+is no test copy: a delete there is a delete on the live site.
 
 ## Architecture
 
-Two-phase build pipeline:
+The site is a Vite + React app served from `https://photos.joneisen.me` by one
+CloudFront distribution over two private S3 buckets (`infra/`):
 
-1. **`scripts/fetch-photos.js`** — Node script (AWS SDK S3 client) lists all objects in Cloudflare R2, groups them by top-level folder into albums, and writes `src/data/photos.json`. Root-level files and hidden files are ignored. Album names are derived from folder slugs (`vacation-2024` → `Vacation 2024`).
+- **Site bucket** — build output only: `/` and `/assets/*`.
+- **Photos bucket** — the photos (`/<album>/...`), the album list
+  (`/data/photos.json`) and the blog's summary (`/albums.json`). Its root files,
+  such as `exif-cache.json` and `favorites.json`, are deliberately unreachable.
+  Top-level names the site uses (`client`, `api`, `p`, `assets`, `data`) are
+  refused as album names.
 
-2. **Vite + React app** — Imports `photos.json` at build time (static import, not a runtime fetch). Routes:
-   - `/` → `Home` — latest 8 favorites + 4 newest albums, each with a link to the full list
-   - `/albums` → `AlbumGrid` — grid of album covers
-   - `/favorites` → `FavoritesGallery` — gallery of favorite photos
-   - `/album/:albumId` → `PhotoGallery` — photo grid with `PhotoViewer` lightbox overlay
+**The album list.** `scripts/publishList.js` lists the bucket, reads the JSON
+files beside the photos, builds the list with `scripts/albumList.js`, and writes
+`data/photos.json` and `albums.json`. Each top-level folder is an album;
+root-level and hidden files are ignored. Album names come from folder slugs
+(`2024-vacation-photos` → `Vacation Photos`, year `2024`).
+
+**The app** fetches `/data/photos.json` when it opens (`src/data/loadPhotos.js`),
+showing a loading state and then a retry button on failure. Hash routes:
+- `/` → `Home` — latest 8 favorites + 4 newest albums, each with a link to the full list
+- `/albums` → `AlbumGrid` — grid of album covers
+- `/favorites` → `FavoritesGallery` — gallery of favorite photos
+- `/camera` → `CameraGrid`, `/camera/:cameraSlug` → `CameraPhotos` — photos by camera
+- `/album/:albumId` → `PhotoGallery` — photo grid with `PhotoViewer` lightbox overlay
 
 `PhotoViewer` handles keyboard navigation (arrow keys, escape) and is rendered inside `PhotoGallery` when a photo is selected (controlled by index state).
 
-The Vite `base` is set to `/photos.joneisen.me/` for GitHub Pages deployment. CI/CD runs both build steps via GitHub Actions on push to `main`, deploying to GitHub Pages.
+**Deploying.** A push to `main` runs `.github/workflows/deploy.yml`: CI
+(`ci.yml`, which pull requests run too), then `cdk deploy PhotosSite`, then
+`scripts/publish-site.sh` and `scripts/smoke-test.js`. The two AWS jobs assume
+separate roles through OIDC that trust only `main`; neither job may set
+`environment:`. The `PhotosAccount` stack (roles, budget alert) is only deployed
+by hand, but a push to `main` is still effectively account admin, through the CDK
+bootstrap roles. The repo and its Actions logs are public: no account IDs, emails,
+bucket names or distribution IDs in commits.
 
 ## Data Shape
 
-`src/data/photos.json`:
+`data/photos.json` in S3 (`src/data/photos.json` from `build:photos` is the same):
 ```json
 {
   "albums": [
     {
       "id": "album-slug",
       "name": "Album Name",
+      "year": null,
       "cover": "https://...",
-      "photos": [{ "url": "...", "thumbnail": "...", "filename": "..." }]
+      "firstPhotoDate": "2026-01-01T12:00:00.000Z",
+      "cameras": ["..."],
+      "lenses": ["..."],
+      "photos": [{
+        "url": "https://...", "thumbnail": "https://...", "web": "https://...",
+        "filename": "...", "date": "...",
+        "camera": null, "lens": null, "focalLength": null,
+        "aperture": null, "shutter": null, "iso": null
+      }]
     }
-  ]
+  ],
+  "favorites": ["photo objects, as above, newest first"]
 }
 ```
+
+`albums.json` is the blog's summary: `{ "albums": [{ "id", "name", "count", "cover" }] }`.
 
 Note: `url` points at the full-size original, which may not be uploaded yet —
 it is identity, not a fetched asset. The site renders `thumbnail` (600px) and
@@ -76,20 +142,22 @@ originals to a gitignored `.pending-originals.json`; `upload:originals` drains i
 
 ## EXIF
 
-`scripts/exif.js` holds `parseExif`; `exif-cache.json` in R2 is the cache that
-`fetch-photos.js` reads. Two writers fill it:
+`scripts/exif.js` holds `parseExif`; `exif-cache.json` in S3 is the cache that
+the album list is built from. Two writers fill it:
 
 - **`upload-photos.js`** parses the full original already in memory, then does
   one read-merge-write at the end of the run. Concurrent per-photo writes of a
   single JSON object would drop each other's entries.
 - **`process.js`** backfills anything missing by range-reading the first 128KB
-  over HTTP, preferring the original and falling back to the `.web/` derivative
-  (which is why `makeWebSized` keeps metadata and `makeThumbnail` does not).
+  from S3, preferring the original and falling back to the `.web/` derivative
+  (which is why `makeWebSized` keeps metadata and `makeThumbnail` does not). If
+  any photo fails it exits 1 without publishing. `--force` redoes every photo,
+  but one that fails keeps its old entry.
 
 A photo with no readable EXIF caches `{}` on purpose — that is the answer, so
 `process.js` stops re-fetching it forever. `loadExifCache` throws on any read
 failure other than a genuinely absent object, because both writers merge onto
 what they read: a blip reported as "empty" would erase the whole cache.
 
-Without this, a new album's `date` falls back to R2's `LastModified` — upload
+Without this, a new album's `date` falls back to S3's `LastModified` — upload
 time, not capture time — which mis-sorts the album and can pick the wrong cover.
