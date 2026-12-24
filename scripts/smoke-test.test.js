@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { runChecks, runUntilHealthy } from './smoke-test.js';
+import { resultLine, runChecks, runUntilHealthy } from './smoke-test.js';
 
 const SITE = 'https://site.example';
 
@@ -122,6 +122,19 @@ for (const [why, album] of [['missing', null], ['relative', { cover: 'a/b.jpg' }
   });
 }
 
+const coverLine = async (changes = {}) => {
+  const results = await runChecks(SITE, fakeFetch({ ...healthy(), ...changes }));
+  return resultLine(results.find(result => result.name === 'album cover'));
+};
+
+test('names the host the list points at, whether the cover check passes or fails', async () => {
+  assert.match(await coverLine(), /^ok .*photos\.example/);
+  assert.match(
+    await coverLine({ '/fall-2026/.thumbnails/DSCF4036%201.jpg': { status: 403 } }),
+    /^FAIL .*returned 403.*photos\.example/,
+  );
+});
+
 // ── retries ───────────────────────────────────────────────────────────────────
 
 const PASS = [{ name: 'home page', ok: true }];
@@ -156,5 +169,28 @@ test('stops retrying once the overall time is up', async () => {
   const { calls, check, sleep } = scripted(FAIL);
 
   await runUntilHealthy(check, { attempts: 3, delayMs: 10, sleep, signal: AbortSignal.abort() });
+  assert.equal(calls.checks, 1);
+});
+
+const CUT_OFF = [{ name: 'home page', ok: false, detail: 'The operation was aborted due to timeout' }];
+
+test('an attempt cut off by the deadline does not hide the results before it', async () => {
+  const deadline = new AbortController();
+  const { calls, check, sleep } = scripted(FAIL, CUT_OFF);
+  const run = async () => {
+    if (calls.checks === 1) deadline.abort();
+    return check();
+  };
+
+  assert.equal(await runUntilHealthy(run, { attempts: 5, delayMs: 10, sleep, signal: deadline.signal }), FAIL);
+  assert.equal(calls.checks, 2);
+});
+
+test('does not start another attempt when the deadline expires during the pause', async () => {
+  const deadline = new AbortController();
+  const { calls, check } = scripted(FAIL, CUT_OFF);
+  const sleep = async () => deadline.abort();
+
+  assert.equal(await runUntilHealthy(check, { attempts: 5, delayMs: 10, sleep, signal: deadline.signal }), FAIL);
   assert.equal(calls.checks, 1);
 });

@@ -11,15 +11,18 @@ const TOTAL_TIMEOUT_MS = 50_000;
 
 // ── checks ────────────────────────────────────────────────────────────────────
 
-// Each check resolves to nothing when it passes, and throws the reason when not.
+// Each check resolves when it passes, optionally with something worth reporting,
+// and throws the reason when not.
 const check = async (name, verify) => {
   try {
-    await verify();
-    return { name, ok: true };
+    return { name, ok: true, detail: await verify() };
   } catch (error) {
     return { name, ok: false, detail: error.message };
   }
 };
+
+export const resultLine = ({ name, ok, detail }) =>
+  `${ok ? 'ok   ' : 'FAIL '} ${name}${detail ? `: ${detail}` : ''}`;
 
 const expect = (condition, reason) => {
   if (!condition) throw new Error(reason);
@@ -81,11 +84,21 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
     await check('album cover', async () => {
       const cover = (await albums)[0]?.cover;
       expect(URL.canParse(cover), `the first album's cover is not an absolute URL: ${cover}`);
+      const { host, pathname } = new URL(cover);
+      // Reported either way and never a failure: the site is tested at its own
+      // address, but a list naming the wrong host shows no photos.
+      const listed = `the list names images on ${host}`;
+
       // The list names the public host. Appending the path to this site's origin,
       // rather than resolving it, keeps a path starting "//" from leaving it.
-      const response = await get(`${site.origin}${new URL(cover).pathname}`);
-      expectOk(response);
-      expect(response.type.startsWith('image/'), `${response.url.pathname} is "${response.type}", not an image`);
+      try {
+        const response = await get(`${site.origin}${pathname}`);
+        expectOk(response);
+        expect(response.type.startsWith('image/'), `${response.url.pathname} is "${response.type}", not an image`);
+      } catch (error) {
+        throw new Error(`${error.message} (${listed})`);
+      }
+      return listed;
     }),
     // A root file of the photos bucket, which the site must not serve.
     await check('private files', async () => {
@@ -103,10 +116,19 @@ const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 export const runUntilHealthy = async (run, {
   attempts = ATTEMPTS, delayMs = DELAY_MS, sleep = pause, signal,
 } = {}) => {
+  let completed;
+
   for (let attempt = 1; ; attempt += 1) {
     const results = await run();
-    if (results.every(result => result.ok) || attempt >= attempts || signal?.aborted) return results;
+    if (results.every(result => result.ok)) return results;
+    // The deadline cuts off the attempt under way, whose errors would then say
+    // only that, so the one before it is what tells what is wrong.
+    if (signal?.aborted) return completed ?? results;
+    completed = results;
+    if (attempt >= attempts) return completed;
+
     await sleep(delayMs);
+    if (signal?.aborted) return completed;
   }
 };
 
@@ -125,9 +147,7 @@ const main = async () => {
   });
 
   const results = await runUntilHealthy(() => runChecks(siteUrl, timedFetch), { signal: deadline });
-  for (const { name, ok, detail } of results) {
-    console.log(ok ? `ok    ${name}` : `FAIL  ${name}: ${detail}`);
-  }
+  for (const result of results) console.log(resultLine(result));
   if (!results.every(result => result.ok)) process.exitCode = 1;
 };
 
