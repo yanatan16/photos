@@ -4,6 +4,7 @@ import { writeFileSync } from 'fs';
 import { join } from 'path';
 import { CopyObjectCommand } from '@aws-sdk/client-s3';
 import { mv, rm } from './s3.js';
+import { createFileLock } from './fileLock.js';
 import { createJsonStore } from './jsonStore.js';
 import { createFakeS3 } from './testing/fakeS3.js';
 import { noLock, tempDir } from './testing/tempDir.js';
@@ -37,7 +38,9 @@ const setup = (t, options = {}) => {
   const store = (key, fallback) =>
     createJsonStore(key, fallback, { client: s3.client, bucketName: 'bucket', lock: noLock });
   const cleared = [];
-  const recordPath = join(tempDir(t), 'rename.json');
+  const dir = tempDir(t);
+  const recordPath = join(dir, 'rename.json');
+  const lockPath = join(dir, 'action.lock');
   const injected = {
     clear: async (keys) => { cleared.push(...keys); },
     queue: fakeQueue(),
@@ -48,12 +51,14 @@ const setup = (t, options = {}) => {
       exif: store('exif-cache.json', {}),
     },
     recordPath,
+    lock: createFileLock({ path: lockPath, timeoutMs: 0 }),
     ...options,
   };
   return {
     s3,
     cleared,
     recordPath,
+    lockPath,
     queue: injected.queue,
     mv: (...args) => mv(s3.client, 'bucket', args, injected),
     rm: (...args) => rm(s3.client, 'bucket', args, injected),
@@ -123,6 +128,16 @@ test('rm removes an album with everything kept under its name', async (t) => {
   assert.deepEqual(s3.favorites(), ['b/3.jpg']);
   assert.deepEqual(s3.queue.load(), []);
   assert.deepEqual(s3.cleared, ['a/*']);
+});
+
+test('mv and rm of an album are refused while another is being changed', async (t) => {
+  const s3 = setup(t);
+  // This process is alive, so its lock counts as held.
+  writeFileSync(s3.lockPath, String(process.pid));
+  const before = s3.keys();
+  await assert.rejects(s3.mv('a', 'c'), /Another album is being renamed or deleted/);
+  await assert.rejects(s3.rm('a'), /Another album is being renamed or deleted/);
+  assert.deepEqual(s3.keys(), before);
 });
 
 test('rm finishes a delete whose photos were all gone', async (t) => {

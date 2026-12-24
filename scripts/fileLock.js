@@ -50,7 +50,8 @@ const createOwn = (path, write) => {
   return true;
 };
 
-// Keeps two programs from doing the same thing at once.
+// Keeps two programs from doing the same thing at once. With a `timeoutMs` of 0
+// it refuses at once rather than wait for a live holder.
 export const createFileLock = ({
   path,
   timeoutMs = 60_000,
@@ -104,8 +105,11 @@ export const createFileLock = ({
     if (Date.now() >= deadline) {
       // A takeover file outlasts its owner only if that died mid-takeover. It is
       // not removed automatically, which would bring back the race above.
-      throw new Error(`Another program (process ${holder || 'unknown'}) still holds the lock. `
-        + `If none is running, delete ${path} and, if it is there, ${takeover}`);
+      throw Object.assign(
+        new Error(`Another program (process ${holder || 'unknown'}) still holds the lock. `
+          + `If none is running, delete ${path} and, if it is there, ${takeover}`),
+        { code: 'ELOCKED' },
+      );
     }
     await delay(pollMs);
   }

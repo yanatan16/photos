@@ -4,6 +4,7 @@ import { CopyObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { assertNewSlug } from './albumNames.js';
 import { invalidateCdn } from './cdn.js';
 import { mapWithConcurrency } from './concurrency.js';
+import { createFileLock } from './fileLock.js';
 import { copySource } from './keys.js';
 import { listAllObjects } from './s3list.js';
 import { createPendingQueue } from './pendingOriginals.js';
@@ -28,6 +29,33 @@ const STORES = {
   covers: { load: loadCovers, update: updateCovers },
   lensOverrides: { load: loadLensOverrides, update: updateLensOverrides },
   exif: { load: loadExifCache, update: updateExifCache },
+};
+
+// ── one action at a time ──────────────────────────────────────────────────────
+
+const LOCK_PATH = fileURLToPath(new URL('../.album-action.lock', import.meta.url));
+
+// Refused rather than queued: a second one is most likely a double click, and
+// what it was asked to do may no longer make sense after the first.
+const lockAlbumActions = createFileLock({ path: LOCK_PATH, timeoutMs: 0 });
+
+// Held from the first check to the last change, because each action trusts what
+// it checked at the start. The edit and queue locks are taken inside this one,
+// never the other way around.
+const whileLocked = async (lock, action) => {
+  let release;
+  try {
+    release = await lock();
+  } catch (error) {
+    if (error.code !== 'ELOCKED') throw error;
+    throw new Error('Another album is being renamed or deleted, so nothing was changed. '
+      + `Try again when that is done.\n${error.message}`, { cause: error });
+  }
+  try {
+    return await action();
+  } finally {
+    release();
+  }
 };
 
 // ── the record of a rename under way ──────────────────────────────────────────
@@ -291,7 +319,10 @@ const assertCanRename = async ({ client, bucketName, from, to, waiting }) => {
 // Copies everything before deleting anything, so that a rename cut off at any
 // point leaves each photo under at least one name. Running it again finishes it.
 // `cdnError` is set only when the CDN could not be cleared.
-export const renameAlbum = async ({
+export const renameAlbum = ({ lock = lockAlbumActions, ...options }) =>
+  whileLocked(lock, () => renameLocked(options));
+
+const renameLocked = async ({
   client,
   bucketName,
   from,
@@ -355,7 +386,10 @@ export const hasAlbumReferences = async ({ slug, queue = createPendingQueue(), s
 };
 
 // `cdnError` is set only when the CDN could not be cleared.
-export const deleteAlbum = async ({
+export const deleteAlbum = ({ lock = lockAlbumActions, ...options }) =>
+  whileLocked(lock, () => deleteLocked(options));
+
+const deleteLocked = async ({
   client,
   bucketName,
   slug,

@@ -96,7 +96,7 @@ const mvFile = async (client, bucketName, [src, dest], { clear, queue, recordPat
 const MV_USAGE = 's3 mv <source> <dest>   (an album needs a new name: two cannot be merged)';
 
 export const mv = async (client, bucketName, [src, dest], {
-  clear = invalidateCdn, queue = createPendingQueue(), stores, recordPath,
+  clear = invalidateCdn, queue = createPendingQueue(), stores, recordPath, lock,
 } = {}) => {
   if (!src || !dest) throw new Error(`Usage: ${MV_USAGE}`);
   assertAlbumSlug(dest);
@@ -121,7 +121,7 @@ export const mv = async (client, bucketName, [src, dest], {
 
   console.log(`Renaming album "${src}" → "${dest}" (${objects.length} objects)`);
   const { cdnError } = await renameAlbum({
-    client, bucketName, from: src, to: dest, queue, stores, clear, recordPath,
+    client, bucketName, from: src, to: dest, queue, stores, clear, recordPath, lock,
   });
   if (cdnError) warnCdnNotCleared(cdnError);
 };
@@ -145,7 +145,7 @@ const rmFile = async (client, bucketName, key, { clear, queue, recordPath }) => 
 };
 
 export const rm = async (client, bucketName, [key], {
-  clear = invalidateCdn, queue = createPendingQueue(), stores, recordPath,
+  clear = invalidateCdn, queue = createPendingQueue(), stores, recordPath, lock,
 } = {}) => {
   if (!key) throw new Error('Usage: s3 rm <key>');
 
@@ -164,7 +164,9 @@ export const rm = async (client, bucketName, [key], {
   }
 
   console.log(`Removing album "${key}" (${objects.length} objects)`);
-  const { cdnError } = await deleteAlbum({ client, bucketName, slug: key, queue, stores, clear, recordPath });
+  const { cdnError } = await deleteAlbum({
+    client, bucketName, slug: key, queue, stores, clear, recordPath, lock,
+  });
   if (cdnError) warnCdnNotCleared(cdnError);
 };
 

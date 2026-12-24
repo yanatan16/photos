@@ -7,6 +7,7 @@ import { PutObjectCommand } from '@aws-sdk/client-s3';
 import {
   assertNoUnfinishedRename, assertNotRenaming, deleteAlbum, hasAlbumReferences, renameAlbum,
 } from './albumActions.js';
+import { createFileLock } from './fileLock.js';
 import { createJsonStore } from './jsonStore.js';
 import { createPendingQueue } from './pendingOriginals.js';
 import { createFakeS3 } from './testing/fakeS3.js';
@@ -66,18 +67,27 @@ const setup = (t, { objects = {}, metadata = {}, entries = QUEUE } = {}) => {
       return result;
     },
   };
-  const store = (key, fallback) => createJsonStore(key, fallback, { client, bucketName: 'bucket', lock: noLock });
+  const lockPath = join(dir, 'action.lock');
+  // What goes through a client, so that each of two actions can have its own.
+  const through = (sender) => {
+    const store = (key, fallback) =>
+      createJsonStore(key, fallback, { client: sender, bucketName: 'bucket', lock: noLock });
+    return {
+      client: sender,
+      stores: {
+        favorites: store('favorites.json', []),
+        covers: store('album-covers.json', {}),
+        lensOverrides: store('lens-overrides.json', {}),
+        exif: store('exif-cache.json', {}),
+      },
+    };
+  };
   const shared = {
-    client,
+    ...through(client),
     bucketName: 'bucket',
     queue,
     recordPath,
-    stores: {
-      favorites: store('favorites.json', []),
-      covers: store('album-covers.json', {}),
-      lensOverrides: store('lens-overrides.json', {}),
-      exif: store('exif-cache.json', {}),
-    },
+    lock: createFileLock({ path: lockPath, timeoutMs: 0 }),
     clear: async (keys) => { cleared.push(...keys); },
   };
 
@@ -87,8 +97,12 @@ const setup = (t, { objects = {}, metadata = {}, entries = QUEUE } = {}) => {
     queue,
     queuePath,
     recordPath,
+    lockPath,
     cleared,
     shared,
+    through,
+    // Options for an action whose every request takes this long.
+    slowedBy: (ms) => through({ send: async (command) => { await delay(ms); return client.send(command); } }),
     json: (key) => JSON.parse(s3.objects.get(key).toString()),
     put: (key, value) => s3.objects.set(key, Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))),
     snapshot: () => Object.fromEntries([...s3.objects].map(([key, body]) => [key, body.toString()])),
@@ -410,6 +424,64 @@ test('a CDN failure is returned, not thrown or printed', async (t) => {
 
   assert.equal(warn.mock.calls.length, 0);
   assert.equal(process.exitCode, exitCode);
+});
+
+// ── one at a time ─────────────────────────────────────────────────────────────
+
+const BUSY = /Another album is being renamed or deleted/;
+
+// The slower one used to pass its checks, then erase as left over the details
+// that the faster one had just carried.
+test('two identical renames started together keep all metadata', async (t) => {
+  const album = setup(t);
+
+  const results = await Promise.allSettled([
+    album.rename(album.slowedBy(5)),
+    album.rename(album.slowedBy(20)),
+  ]);
+
+  assert.deepEqual(results.map(({ status }) => status), ['fulfilled', 'rejected']);
+  assert.match(results[1].reason.message, BUSY);
+  assertRenamed(album);
+  assert.equal(existsSync(album.lockPath), false);
+});
+
+test('a delete started during a rename is refused and changes nothing', async (t) => {
+  const album = setup(t);
+  let refused;
+  let requests = 0;
+  album.hooks.on = once('CopyObjectCommand', 'autumn/.web/b.jpg', async () => {
+    // Not one of the two albums, so that only the lock can refuse it. The rename
+    // is still copying, so what the delete did is judged by its own requests.
+    refused = await album.remove({
+      slug: 'fall-2',
+      ...album.through({ send: async () => { requests += 1; return {}; } }),
+    }).then(() => null, error => error);
+    assert.deepEqual(album.queue.load(), QUEUE);
+  });
+
+  await album.rename();
+
+  assert.match(refused.message, BUSY);
+  assert.equal(requests, 0);
+  assertRenamed(album);
+});
+
+test('the lock is released after a failure, so the rename can be finished', async (t) => {
+  const album = setup(t);
+  await interrupt(album, 'CopyObjectCommand', 'autumn/.web/b.jpg');
+  assert.equal(existsSync(album.lockPath), false);
+  await album.rename();
+  assertRenamed(album);
+});
+
+test('the lock of a program that died is taken over, and its rename finished', async (t) => {
+  const album = setup(t);
+  await interrupt(album, 'CopyObjectCommand', 'autumn/.web/b.jpg');
+  // Larger than any process ID.
+  writeFileSync(album.lockPath, '99999999');
+  await album.rename();
+  assertRenamed(album);
 });
 
 // ── delete ────────────────────────────────────────────────────────────────────

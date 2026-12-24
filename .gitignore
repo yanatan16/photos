@@ -36,6 +36,9 @@ public/albums.json
 # Names an album rename that has not finished
 .admin-rename.json*
 
+# Held while a whole album is being renamed or deleted
+.album-action.lock*
+
 # CDK output
 infra/cdk.out
 

@@ -91,6 +91,7 @@ test('a fresh empty lock file is waited on', async (t) => {
   writeFileSync(path, '');
 
   await assert.rejects(createFileLock({ path, timeoutMs: 20, pollMs: 5 })(), /delete/);
+  await assert.rejects(createFileLock({ path, timeoutMs: 20, pollMs: 5 })(), { code: 'ELOCKED' });
 
   assert.equal(readFileSync(path, 'utf8'), '');
 });
@@ -141,4 +142,17 @@ test('a takeover file whose ID cannot be written is not left behind', async (t) 
   // The next edit, with room on the disk again, gets the lock.
   await createFileLock({ path, isAlive, timeoutMs: 20 })();
   assert.equal(readFileSync(path, 'utf8'), String(process.pid));
+});
+
+test('with no timeout a held lock is refused without a wait, and a dead one still taken over', async (t) => {
+  const path = join(tempDir(t), 'lock');
+  const lock = createFileLock({ path, timeoutMs: 0, pollMs: 60_000 });
+
+  const release = await lock();
+  await assert.rejects(lock(), { code: 'ELOCKED' });
+  release();
+
+  writeFileSync(path, '4242');
+  (await createFileLock({ path, timeoutMs: 0, pollMs: 60_000, isAlive: () => false })())();
+  assert.equal(existsSync(path), false);
 });
