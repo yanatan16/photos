@@ -62,12 +62,14 @@ const LOCK_PATH = fileURLToPath(new URL('../.originals.lock', import.meta.url));
 // For every program that calls uploadOriginals to hold while it does. Two at once
 // could be sending an older and a newer original of the same photo. If the older
 // landed last, S3 would keep that one, and the newer one's only copy would
-// already be gone.
+// already be gone. Whole-album actions hold it too: see albumActions.js, which
+// also has the order that locks are taken in.
 export const lockOriginals = createFileLock({ path: LOCK_PATH, timeoutMs: 0 });
 
 // ── upload ────────────────────────────────────────────────────────────────────
 
-// Takes the hooks uploadPhotos takes, and two for a caller that lists the items
+// Takes the hooks uploadPhotos takes, with a `note` for onFinish if something is
+// left to say about an original that was uploaded, and two for a caller that lists the items
 // up front:
 // - `onPlan({ items, dropped })`: once the files have been looked for, before the
 //   missing ones are dropped from the queue.
@@ -158,15 +160,17 @@ export const uploadOriginals = async ({
     // Another entry may still need the file: an album rename re-keys the queue,
     // perhaps while this was uploading.
     const stillQueued = remaining.some(entry => entry.localPath === item.localPath);
+    let note;
     if (!stillQueued && isStaged(item.localPath)) {
       try {
         await removeStaged(item.localPath);
       } catch (error) {
         // The original is safe in S3; a copy left behind only costs disk space.
-        itemHooks.onNote?.(item, `staged copy not removed: ${error.message}`);
+        note = `staged copy not removed: ${error.message}`;
+        itemHooks.onNote?.(item, note);
       }
     }
-    itemHooks.onFinish?.(item);
+    itemHooks.onFinish?.(item, note && { note });
   });
 
   let cdnError;

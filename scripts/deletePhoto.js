@@ -27,6 +27,8 @@ export const clearCoverIfMatches = (covers, albumSlug, filename) =>
 
 // ── effect: delete the photo's S3 objects, then clean up references ─────────────
 
+// An error has `filesDeleted` set if only the cleanup is left to do.
+
 export const deletePhoto = async (key, {
   client = createS3Client(),
   bucketName = getBucketName(),
@@ -68,7 +70,10 @@ export const deletePhoto = async (key, {
     await update(LENS_OVERRIDES_KEY, {}, overrides => setLensOverride(overrides, key, '').overrides);
     await update(EXIF_CACHE_KEY, {}, cache => without(cache, key));
   } catch (error) {
-    throw new Error(`${key}: the photo's files are deleted, but its cleanup is unfinished: ${error.message}`
-      + '\nDelete it again to finish.', { cause: error });
+    throw Object.assign(
+      new Error(`${key}: the photo's files are deleted, but its cleanup is unfinished: ${error.message}`
+        + '\nDelete it again to finish.', { cause: error }),
+      { filesDeleted: true },
+    );
   }
 };

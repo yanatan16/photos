@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import {
   addPending, removePending, parsePending, pendingEntriesUnder, createPendingQueue,
@@ -172,3 +172,45 @@ for (const [step, broken] of [['write', { write: halfWrite }], ['rename', { rena
     assert.deepEqual(stored(path), [entry('a.jpg')]);
   });
 }
+
+// ── a project folder that moves ───────────────────────────────────────────────
+
+test('a file inside the project is stored relative to it, and still found after the project moves', async (t) => {
+  const parent = tempDir(t);
+  const before = join(parent, 'before');
+  const after = join(parent, 'after');
+  mkdirSync(before);
+  const queueIn = (root) => createPendingQueue({ path: join(root, 'queue.json') });
+  await queueIn(before).add({ localPath: join(before, 'staged', 'a.jpg'), key: 'album/a.jpg' });
+  await queueIn(before).add(entry('b.jpg'));
+
+  assert.deepEqual(queueIn(before).load()[0].localPath, join(before, 'staged', 'a.jpg'));
+  renameSync(before, after);
+
+  const queue = queueIn(after);
+  assert.deepEqual(stored(join(after, 'queue.json')).map(({ localPath }) => localPath), [join('staged', 'a.jpg'), entry('b.jpg').localPath]);
+  const [moved] = queue.load();
+  assert.equal(moved.localPath, join(after, 'staged', 'a.jpg'));
+  assert.deepEqual(await queue.removeEntry(moved), [entry('b.jpg')]);
+});
+
+test('an entry stored with its whole path still works, also inside the project', async (t) => {
+  const path = queueFile(t);
+  const inside = { localPath: join(dirname(path), 'staged', 'a.jpg'), key: 'album/a.jpg' };
+  const outside = { localPath: `${dirname(path)}-2/a.jpg`, key: 'album/b.jpg' };
+  writeFileSync(path, JSON.stringify([inside, outside]));
+  const queue = createPendingQueue({ path });
+
+  assert.deepEqual(queue.load(), [inside, outside]);
+  assert.deepEqual(await queue.removeEntry(inside), [outside]);
+  assert.deepEqual(stored(path), [outside]);
+});
+
+test('the folder that paths are relative to can be given', async (t) => {
+  const root = tempDir(t);
+  const path = queueFile(t);
+
+  await createPendingQueue({ path, root }).add({ localPath: join(root, 'a.jpg'), key: 'album/a.jpg' });
+
+  assert.equal(stored(path)[0].localPath, 'a.jpg');
+});

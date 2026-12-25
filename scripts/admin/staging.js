@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
 import { createWriteStream, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
-import { join, relative, resolve, sep } from 'path';
+import { dirname, join, relative, resolve, sep } from 'path';
 import { pipeline } from 'stream/promises';
+import { fromStoredPath, toStoredPath } from '../storedPaths.js';
 
 // Copies of dropped originals, each in a folder of its own, and the record of
 // which are still to be uploaded. A browser does not say where a dropped file
@@ -26,10 +27,23 @@ const parseState = (text) => {
   return state;
 };
 
+const withPaths = (state, change) => ({
+  ...state,
+  uploads: state.uploads.map(upload => ({ ...upload, localPath: change(upload.localPath) })),
+});
+
 const without = (uploads, id) => uploads.filter(upload => upload.id !== id);
 
-export const createStaging = ({ dir, statePath }) => {
-  const root = resolve(dir);
+// The IDs in these paths, whatever folder they are in: after the project moves, a
+// path recorded whole still names a copy that must be kept.
+const idsIn = (paths) => new Set(paths.flatMap(path => path.split(sep)).filter(part => ID_PATTERN.test(part)));
+
+const pathsOf = (entries) => entries.map(({ localPath }) => localPath);
+
+// `root` is the folder that recorded paths are relative to: the project, where
+// the record itself is.
+export const createStaging = ({ dir, statePath, root = dirname(resolve(statePath)) }) => {
+  const stagedDir = resolve(dir);
   // Folders whose copy has no record yet.
   const writing = new Set();
 
@@ -46,7 +60,7 @@ export const createStaging = ({ dir, statePath }) => {
       throw error;
     }
     try {
-      return parseState(text);
+      return withPaths(parseState(text), path => fromStoredPath(root, path));
     } catch (error) {
       throw new Error(`The admin's record of uploads at ${statePath} is damaged: ${error.message}. Repair it by hand.`);
     }
@@ -56,7 +70,7 @@ export const createStaging = ({ dir, statePath }) => {
   const save = (state) => {
     const temporary = `${statePath}.tmp`;
     try {
-      writeFileSync(temporary, JSON.stringify(state, null, 2));
+      writeFileSync(temporary, JSON.stringify(withPaths(state, path => toStoredPath(root, path)), null, 2));
       renameSync(temporary, statePath);
     } catch (error) {
       rmSync(temporary, { force: true });
@@ -73,22 +87,26 @@ export const createStaging = ({ dir, statePath }) => {
 
   // The folder a staged copy is in, or null for any other path.
   const idOf = (path) => {
-    const parts = relative(root, resolve(path)).split(sep);
+    const parts = relative(stagedDir, resolve(path)).split(sep);
     return parts.length === 2 && ID_PATTERN.test(parts[0]) ? parts[0] : null;
   };
 
-  const removeFolder = (id) => rmSync(join(root, id), { recursive: true, force: true });
+  const removeFolder = (id) => rmSync(join(stagedDir, id), { recursive: true, force: true });
 
   const folders = () => {
     try {
-      return readdirSync(root).filter(name => ID_PATTERN.test(name));
+      return readdirSync(stagedDir).filter(name => ID_PATTERN.test(name));
     } catch (error) {
       if (error.code === 'ENOENT') return [];
       throw error;
     }
   };
 
-  const idsIn = (entries) => new Set(entries.map(({ localPath }) => idOf(localPath)));
+  // What an unfinished upload still needs.
+  const isRecorded = (id) => {
+    const { uploads } = load();
+    return uploads.some(upload => upload.id === id) || idsIn(pathsOf(uploads)).has(id);
+  };
 
   const isStaged = (path) => idOf(path) !== null;
 
@@ -99,7 +117,7 @@ export const createStaging = ({ dir, statePath }) => {
     load();
 
     const id = randomUUID();
-    const folder = join(root, id);
+    const folder = join(stagedDir, id);
     const partial = join(folder, '.part');
     const localPath = join(folder, key.split('/').at(-1));
 
@@ -132,7 +150,7 @@ export const createStaging = ({ dir, statePath }) => {
     // admin stopped between the two steps.
     discard: (id, queueEntries) => {
       update(({ uploads }) => ({ uploads: without(uploads, id) }));
-      if (!idsIn(queueEntries).has(id)) removeFolder(id);
+      if (!idsIn(pathsOf(queueEntries)).has(id)) removeFolder(id);
     },
 
     drafts: () => load().drafts,
@@ -151,9 +169,18 @@ export const createStaging = ({ dir, statePath }) => {
     // record once it is queued, so a queue read earlier could miss one that has
     // since left the record.
     sweep: (queueEntries) => {
-      const needed = idsIn([...load().uploads, ...queueEntries]);
-      for (const id of folders()) {
-        if (!needed.has(id) && !writing.has(id)) removeFolder(id);
+      const { uploads } = load();
+      const needed = new Set([
+        ...uploads.map(({ id }) => id),
+        ...idsIn(pathsOf([...uploads, ...queueEntries])),
+        ...writing,
+      ]);
+      for (const id of folders().filter(name => !needed.has(name))) {
+        try {
+          removeFolder(id);
+        } catch (error) {
+          console.warn(`Could not remove ${join(stagedDir, id)}, which is no longer needed: ${error.message}`);
+        }
       }
     },
 
@@ -163,12 +190,12 @@ export const createStaging = ({ dir, statePath }) => {
     removeStaged: (path) => {
       if (!isStaged(path)) throw new Error(`${path} is not a staged copy.`);
       const id = idOf(path);
-      if (!idsIn(load().uploads).has(id) && !writing.has(id)) removeFolder(id);
+      if (!isRecorded(id) && !writing.has(id)) removeFolder(id);
     },
 
     // What the copies take up on this disk.
     bytes: () => folders()
-      .flatMap(id => readdirSync(join(root, id)).map(name => statSync(join(root, id, name)).size))
+      .flatMap(id => readdirSync(join(stagedDir, id)).map(name => statSync(join(stagedDir, id, name)).size))
       .reduce((total, size) => total + size, 0),
   };
 };

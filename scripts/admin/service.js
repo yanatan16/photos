@@ -1,9 +1,8 @@
 import { statSync } from 'fs';
-import { extname } from 'path';
 import { fileURLToPath } from 'url';
 import { createS3Client, getBucketName, getPublicUrl } from '../s3client.js';
-import { assertAlbumSlug, logicalPhotoKeys } from '../keys.js';
-import { assertNewSlug, displayName, slugFromName } from '../albumNames.js';
+import { logicalPhotoKeys } from '../keys.js';
+import { displayName, slugFromName } from '../albumNames.js';
 import {
   RECORD_PATH, deleteAlbum as deleteStoredAlbum, hasAlbumReferences, loadUnfinishedRename, lockAlbumActions,
   renameAlbum as renameStoredAlbum,
@@ -12,6 +11,7 @@ import { buildAlbumList } from '../albumList.js';
 import { invalidateCdn } from '../cdn.js';
 import { deletePhoto as deleteStoredPhoto } from '../deletePhoto.js';
 import { albumSlugFromKey, favoriteKey, filenameFromKey } from '../favorites.js';
+import { createFileLock } from '../fileLock.js';
 import { createJsonStore, lockEdits } from '../jsonStore.js';
 import { FAVORITES_KEY } from '../favoritesStore.js';
 import { COVERS_KEY } from '../coversStore.js';
@@ -20,75 +20,15 @@ import { EXIF_CACHE_KEY } from '../exifStore.js';
 import { createPendingQueue, pendingEntriesUnder } from '../pendingOriginals.js';
 import { loadAlbumData, publishList } from '../publishList.js';
 import { listAlbumKeys, listAllObjects } from '../s3list.js';
-import { SUPPORTED_EXTENSIONS } from '../upload.js';
 import { lockOriginals } from '../uploadOriginals.js';
+import { assertFilename, assertIds, assertName, assertPhotoKey, assertSlug, newSlug, refuse } from './checks.js';
 import { AdminError, toAdminError } from './errors.js';
-import { cdnWarning, createHolds, createJobs, createUploads } from './jobs.js';
+import { createHolds, shareLock } from './holds.js';
+import { cdnWarning, createJobs, createUploads } from './jobs.js';
 import { createStaging } from './staging.js';
 
 // Everything the admin can do, with no HTTP. It runs for as long as the admin is
 // open, beside commands that may change the same things.
-
-// ── checks on what the page sends ─────────────────────────────────────────────
-
-const refuse = (status, message, code) => { throw new AdminError(message, { status, code }); };
-
-const HEIC = new Set(['.heic', '.heif']);
-
-// The longest name a Mac's disk allows.
-const MAX_NAME_BYTES = 255;
-
-const assertFilename = (filename) => {
-  if (typeof filename !== 'string' || !filename) refuse(400, 'The file has no name.');
-  if (filename.includes('/') || filename.startsWith('.') || /\p{Cc}/u.test(filename)) {
-    refuse(400, `"${filename}" cannot be used as a file name: it has a slash, a leading dot or a control character.`);
-  }
-  if (Buffer.byteLength(filename) > MAX_NAME_BYTES) refuse(400, `The file name "${filename}" is too long.`);
-
-  const extension = extname(filename).toLowerCase();
-  if (SUPPORTED_EXTENSIONS.has(extension)) return;
-  refuse(415, HEIC.has(extension)
-    ? `"${filename}" is a HEIC photo, which cannot be resized here. Export it as a JPEG first.`
-    : `"${filename}" is not a supported photo. Use a JPEG, PNG, GIF, WebP or AVIF file.`);
-};
-
-const assertSlug = (slug) => {
-  if (typeof slug !== 'string' || !slug || slug.includes('/') || slug.startsWith('.')) refuse(400, 'That is not an album.');
-};
-
-// Refuses the bucket's root files above all: they hold every album's details.
-const assertPhotoKey = (key) => {
-  if (typeof key !== 'string' || key.startsWith('.') || !logicalPhotoKeys([key]).has(key)) {
-    refuse(400, 'That is not a photo.');
-  }
-  try {
-    assertAlbumSlug(key);
-  } catch (error) {
-    refuse(400, error.message);
-  }
-};
-
-const assertIds = (ids) => {
-  if (!Array.isArray(ids) || ids.length === 0) refuse(400, 'No photos were named.');
-};
-
-const assertName = (name) => {
-  if (typeof name !== 'string') refuse(400, 'The album has no name.');
-};
-
-const newSlug = (name, taken) => {
-  const slug = slugFromName(name);
-  const check = (existing, status, code) => {
-    try {
-      assertNewSlug(slug, existing);
-    } catch (error) {
-      refuse(status, error.message, code);
-    }
-  };
-  check([], 400);
-  check(taken, 409, 'exists');
-  return slug;
-};
 
 // ── small helpers ─────────────────────────────────────────────────────────────
 
@@ -104,16 +44,77 @@ const warningFrom = (cdnError) => (cdnError ? { warning: cdnWarning(cdnError) } 
 
 const albumsOf = (keys) => new Set(keys.filter(key => key.includes('/')).map(albumSlugFromKey));
 
+// ── publishing ────────────────────────────────────────────────────────────────
+
+const WAITING = 'Waiting for photos to finish uploading.';
+
+// Publishing takes seconds, so nothing waits for it: how it went is in the state.
+// Only the latest one is reported, as it includes every change before.
+const createBackgroundPublisher = (publish) => {
+  let current = { state: 'idle', message: null };
+  let latest = 0;
+  let pauses = 0;
+  let isWaiting = false;
+
+  const report = (state) => {
+    latest += 1;
+    const own = latest;
+    current = state;
+    return (outcome) => { if (own === latest) current = outcome; };
+  };
+
+  const start = () => {
+    const settle = report({ state: 'running', message: null });
+    (async () => publish())().then(
+      () => settle({ state: 'idle', message: null }),
+      (error) => {
+        const { message, code, command } = toAdminError(error);
+        settle({
+          state: 'failed',
+          message: `Your changes are saved, but they are not live yet: ${message}`,
+          ...(code && { code }),
+          ...(command && { command }),
+        });
+      },
+    );
+  };
+
+  return {
+    state: () => current,
+    isWaiting: () => isWaiting,
+    soon: () => {
+      if (pauses === 0) {
+        start();
+        return;
+      }
+      isWaiting = true;
+      report({ state: 'running', message: WAITING });
+    },
+    // Until the function this returns is called, publishes wait. One then does for
+    // all of them.
+    pause: () => {
+      pauses += 1;
+      return () => {
+        pauses -= 1;
+        if (pauses > 0 || !isWaiting) return;
+        isWaiting = false;
+        start();
+      };
+    },
+  };
+};
+
 // ── service ───────────────────────────────────────────────────────────────────
 
 // All required, so that a test which forgets one fails, rather than reaching the
 // live site or this project's own files.
 const REQUIRED = [
   'createClient', 'bucketName', 'publicUrl', 'queue', 'staging', 'recordPath',
-  'lockAlbums', 'lockEdits', 'lockOriginals', 'clear', 'publish',
+  'lockAdmin', 'lockAlbums', 'lockEdits', 'lockOriginals', 'clear', 'publish',
 ];
 
-// `retry` takes withRetry's options, for the uploads.
+// `retry` takes withRetry's options, for the uploads. Nothing happens, on disk or
+// anywhere else, until start().
 export const createService = (deps) => {
   const missing = REQUIRED.filter(name => deps?.[name] === undefined);
   if (missing.length > 0) throw new Error(`createService needs ${missing.join(', ')}.`);
@@ -121,6 +122,8 @@ export const createService = (deps) => {
   const { createClient, bucketName, publicUrl, queue, staging, recordPath, clear } = deps;
   const holds = createHolds();
   const jobs = createJobs();
+  const publishing = createBackgroundPublisher(deps.publish);
+  const lockOriginals = shareLock(deps.lockOriginals);
 
   const storesFor = (client) => {
     const store = (key, fallback) => createJsonStore(key, fallback, { client, bucketName, lock: deps.lockEdits });
@@ -139,34 +142,7 @@ export const createService = (deps) => {
     }
   };
 
-  // ── publishing ──────────────────────────────────────────────────────────────
-
-  let publishState = { state: 'idle', message: null };
-  let publishes = 0;
-
-  // Publishing takes seconds, so nothing waits for it: how it went is in the
-  // state. Only the latest one is reported, as it includes every change before.
-  const publishSoon = () => {
-    publishes += 1;
-    const own = publishes;
-    const settle = (state) => { if (own === publishes) publishState = state; };
-    publishState = { state: 'running', message: null };
-
-    (async () => deps.publish())().then(
-      () => settle({ state: 'idle', message: null }),
-      (error) => {
-        const { message, code, command } = toAdminError(error);
-        settle({
-          state: 'failed',
-          message: `Your changes are saved, but they are not live yet: ${message}`,
-          ...(code && { code }),
-          ...(command && { command }),
-        });
-      },
-    );
-  };
-
-  const uploads = createUploads({ deps, holds, jobs, storesFor, assertNotRenaming, publishSoon });
+  const uploads = createUploads({ deps, holds, jobs, storesFor, assertNotRenaming, publishing, lockOriginals });
 
   // ── state ───────────────────────────────────────────────────────────────────
 
@@ -183,7 +159,7 @@ export const createService = (deps) => {
       stagedBytes: staging.bytes(),
       interrupted: staging.uploads().filter(({ id }) => !running.has(id)).map(({ id, key }) => ({ id, key })),
       jobs: jobs.list(),
-      publish: publishState,
+      publish: publishing.state(),
       // One that is under way here needs no finishing.
       unfinishedRename: unfinished && !holds.isWholeAlbumHeld(unfinished.to) ? unfinished : null,
     };
@@ -272,9 +248,10 @@ export const createService = (deps) => {
       clear,
       recordPath,
       lock: deps.lockAlbums,
+      originalsLock: lockOriginals,
       whenMoved: () => staging.renameAlbum(from, to),
     });
-    publishSoon();
+    publishing.soon();
     return { slug: to, ...warningFrom(cdnError) };
   };
 
@@ -323,9 +300,17 @@ export const createService = (deps) => {
       let cdnError;
       if (isStored) {
         ({ cdnError } = await deleteStoredAlbum({
-          client, bucketName, slug, queue, stores, clear, recordPath, lock: deps.lockAlbums,
+          client,
+          bucketName,
+          slug,
+          queue,
+          stores,
+          clear,
+          recordPath,
+          lock: deps.lockAlbums,
+          originalsLock: lockOriginals,
         }));
-        publishSoon();
+        publishing.soon();
       }
 
       uploads.discardWhere(({ key }) => albumSlugFromKey(key) === slug);
@@ -369,7 +354,7 @@ export const createService = (deps) => {
     return holds.during({ kind: 'edit', albums: [album] }, async () => {
       assertNotRenaming(album);
       await change(storesFor(createClient()));
-      publishSoon();
+      publishing.soon();
     });
   };
 
@@ -395,7 +380,7 @@ export const createService = (deps) => {
     return holds.during({ kind: 'delete', albums: [album], keys: [key] }, async () => {
       assertNotRenaming(album);
       let cdnError;
-      await deleteStoredPhoto(key, {
+      const run = () => deleteStoredPhoto(key, {
         client: createClient(),
         bucketName,
         queue,
@@ -409,8 +394,23 @@ export const createService = (deps) => {
           }
         },
       });
-      publishSoon();
+
+      // Once its files are gone the photo is no longer listed, so there would be
+      // nothing left to click to finish the cleanup.
+      let cleanupError;
+      await run().catch((error) => {
+        if (!error.filesDeleted) throw error;
+        return run().catch((secondError) => { cleanupError = secondError; });
+      });
+
+      publishing.soon();
       uploads.discardWhere(upload => upload.key === key);
+      if (cleanupError) {
+        const { message, ...details } = toAdminError(cleanupError.filesDeleted ? cleanupError.cause : cleanupError);
+        throw new AdminError(`"${filenameFromKey(key)}" is deleted, but not everything recorded about it could be removed: ${message}`, {
+          ...details, cause: cleanupError,
+        });
+      }
       return warningFrom(cdnError);
     });
   };
@@ -431,14 +431,9 @@ export const createService = (deps) => {
   };
 
   const publish = async () => {
-    publishSoon();
+    publishing.soon();
     return {};
   };
-
-  // ── start-up ────────────────────────────────────────────────────────────────
-
-  // Copies left by an admin that was closed or crashed.
-  uploads.sweep();
 
   const methods = {
     state, status, previewName, createAlbum, renameAlbum, finishRename, deleteAlbum,
@@ -446,14 +441,46 @@ export const createService = (deps) => {
     setFavorite, setCover, deletePhoto, publish,
   };
 
+  // ── opening and closing ─────────────────────────────────────────────────────
+
+  let closeAdmin = null;
+
+  // Call before anything else. Two admins would each remove copies that the other
+  // is still writing, so there is only ever one.
+  const start = async () => {
+    const release = await deps.lockAdmin().catch((error) => {
+      throw error.code === 'ELOCKED'
+        ? new AdminError(`The admin is already open.\n${error.message}`, { status: 409, code: 'already-open', cause: error })
+        : error;
+    });
+    closeAdmin = release;
+    // Copies left by an admin that crashed.
+    uploads.sweep();
+  };
+
+  // For when the program is about to end: it does not wait for jobs. Photos that
+  // were still uploading are offered again next time.
+  const stop = async () => {
+    closeAdmin?.();
+    closeAdmin = null;
+  };
+
+  const whenOpen = (method) => async (...args) => {
+    if (!closeAdmin) throw new AdminError('The admin has not been started.');
+    return method(...args);
+  };
+
   // Every failure leaves here as an AdminError.
-  return Object.fromEntries(Object.entries(methods).map(([name, method]) => [name, async (...args) => {
+  const reporting = (method) => async (...args) => {
     try {
       return await method(...args);
     } catch (error) {
       throw toAdminError(error);
     }
-  }]));
+  };
+
+  const open = Object.entries(methods).map(([name, method]) => [name, reporting(whenOpen(method))]);
+  return { start: reporting(start), stop: reporting(stop), ...Object.fromEntries(open) };
 };
 
 // ── the real thing ────────────────────────────────────────────────────────────
@@ -468,6 +495,7 @@ export const liveDependencies = () => ({
   queue: createPendingQueue(),
   staging: createStaging({ dir: inProject('.staged-originals'), statePath: inProject('.admin-state.json') }),
   recordPath: RECORD_PATH,
+  lockAdmin: createFileLock({ path: inProject('.admin.lock'), timeoutMs: 0 }),
   lockAlbums: lockAlbumActions,
   lockEdits,
   lockOriginals,

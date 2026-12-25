@@ -12,6 +12,7 @@ import { loadFavorites, updateFavorites } from './favoritesStore.js';
 import { loadCovers, updateCovers } from './coversStore.js';
 import { loadLensOverrides, updateLensOverrides } from './lensOverridesStore.js';
 import { loadExifCache, updateExifCache } from './exifStore.js';
+import { lockOriginals } from './uploadOriginals.js';
 
 // Shared by the s3 command and the admin server, which runs for a long time:
 // nothing here prints, exits, sets the exit code or publishes.
@@ -39,18 +40,36 @@ const LOCK_PATH = fileURLToPath(new URL('../.album-action.lock', import.meta.url
 // what it was asked to do may no longer make sense after the first.
 export const lockAlbumActions = createFileLock({ path: LOCK_PATH, timeoutMs: 0 });
 
-// Held from the first check to the last change, because each action trusts what
-// it checked at the start. The edit and queue locks are taken inside this one,
-// never the other way around.
-const whileLocked = async (lock, action) => {
-  let release;
+// One message for both locks: a whole-album action elsewhere holds them both, so
+// it is the first that refuses.
+const acquire = async (lock) => {
   try {
-    release = await lock();
+    return await lock();
   } catch (error) {
     if (error.code !== 'ELOCKED') throw error;
-    throw new Error('Another album is being renamed or deleted, so nothing was changed. '
-      + `Try again when that is done.\n${error.message}`, { cause: error });
+    throw new Error('Another album is being renamed or deleted, or originals are being uploaded, so nothing was '
+      + `changed. Try again when that is done.\n${error.message}`, { cause: error });
   }
+};
+
+// Runs a whole-album action holding both locks, from the first check to the last
+// change, because it trusts what it checked at the start. An original already on
+// its way could otherwise land under the old name, or in a deleted album.
+//
+// Every program takes its locks in this order, never the other way around:
+// originals, then album action, then the edit or the queue lock. Those last two
+// are never held together.
+const whileLocked = async ({ lock = lockAlbumActions, originalsLock = lockOriginals }, action) => {
+  const releaseOriginals = await acquire(originalsLock);
+  try {
+    return await whileAlbumLocked(lock, action);
+  } finally {
+    releaseOriginals();
+  }
+};
+
+const whileAlbumLocked = async (lock, action) => {
+  const release = await acquire(lock);
   try {
     return await action();
   } finally {
@@ -322,8 +341,8 @@ const assertCanRename = async ({ client, bucketName, from, to, waiting }) => {
 //
 // `whenMoved` is for a caller that keeps references of its own to the album. It
 // runs before the rename counts as finished, and again if that is resumed.
-export const renameAlbum = ({ lock = lockAlbumActions, ...options }) =>
-  whileLocked(lock, () => renameLocked(options));
+export const renameAlbum = ({ lock, originalsLock, ...options }) =>
+  whileLocked({ lock, originalsLock }, () => renameLocked(options));
 
 const renameLocked = async ({
   client,
@@ -391,8 +410,8 @@ export const hasAlbumReferences = async ({ slug, queue = createPendingQueue(), s
 };
 
 // `cdnError` is set only when the CDN could not be cleared.
-export const deleteAlbum = ({ lock = lockAlbumActions, ...options }) =>
-  whileLocked(lock, () => deleteLocked(options));
+export const deleteAlbum = ({ lock, originalsLock, ...options }) =>
+  whileLocked({ lock, originalsLock }, () => deleteLocked(options));
 
 const deleteLocked = async ({
   client,

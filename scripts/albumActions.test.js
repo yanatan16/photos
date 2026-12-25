@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { setTimeout as delay } from 'timers/promises';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
@@ -68,6 +68,7 @@ const setup = (t, { objects = {}, metadata = {}, entries = QUEUE } = {}) => {
     },
   };
   const lockPath = join(dir, 'action.lock');
+  const originalsLockPath = join(dir, 'originals.lock');
   // What goes through a client, so that each of two actions can have its own.
   const through = (sender) => {
     const store = (key, fallback) =>
@@ -88,6 +89,7 @@ const setup = (t, { objects = {}, metadata = {}, entries = QUEUE } = {}) => {
     queue,
     recordPath,
     lock: createFileLock({ path: lockPath, timeoutMs: 0 }),
+    originalsLock: createFileLock({ path: originalsLockPath, timeoutMs: 0 }),
     clear: async (keys) => { cleared.push(...keys); },
   };
 
@@ -98,6 +100,7 @@ const setup = (t, { objects = {}, metadata = {}, entries = QUEUE } = {}) => {
     queuePath,
     recordPath,
     lockPath,
+    originalsLockPath,
     cleared,
     shared,
     through,
@@ -566,4 +569,35 @@ test('a rename is not finished until whenMoved has succeeded', async (t) => {
   await context.rename({ whenMoved: () => { calls += 1; } });
   assert.equal(calls, 1);
   assertRenamed(context);
+});
+
+// ── originals being uploaded ──────────────────────────────────────────────────
+
+test('nothing is renamed or deleted while originals are being uploaded', async (t) => {
+  const context = setup(t);
+  const before = context.snapshot();
+  // This process is alive, so its lock counts as held.
+  writeFileSync(context.originalsLockPath, String(process.pid));
+
+  await assert.rejects(context.rename(), /originals are being uploaded.*nothing was changed/s);
+  await assert.rejects(context.remove(), /originals are being uploaded.*nothing was changed/s);
+
+  assert.deepEqual(context.snapshot(), before);
+  assert.equal(existsSync(context.lockPath), false);
+
+  unlinkSync(context.originalsLockPath);
+  await context.rename();
+  assert.equal(existsSync(context.originalsLockPath), false);
+});
+
+test('the originals lock is held for the whole of a rename, and taken before the album lock', async (t) => {
+  const context = setup(t);
+  const events = [];
+  const recording = (name) => async () => { events.push(name); return () => { events.push(`${name} freed`); }; };
+
+  await context.rename({
+    originalsLock: recording('originals'), lock: recording('album'), whenMoved: () => { events.push('moved'); },
+  });
+
+  assert.deepEqual(events, ['originals', 'album', 'moved', 'album freed', 'originals freed']);
 });

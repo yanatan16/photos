@@ -23,7 +23,7 @@ const fakeQueue = () => {
   return { load: () => entries, update: async (change) => { entries = change(entries); return entries; } };
 };
 
-// Nothing here may reach the real queue, stores, record or CDN, so each is
+// Nothing here may reach the real queue, stores, record, locks or CDN, so each is
 // always passed.
 const setup = (t, options = {}) => {
   const print = {
@@ -41,6 +41,7 @@ const setup = (t, options = {}) => {
   const dir = tempDir(t);
   const recordPath = join(dir, 'rename.json');
   const lockPath = join(dir, 'action.lock');
+  const originalsLockPath = join(dir, 'originals.lock');
   const injected = {
     clear: async (keys) => { cleared.push(...keys); },
     queue: fakeQueue(),
@@ -52,6 +53,7 @@ const setup = (t, options = {}) => {
     },
     recordPath,
     lock: createFileLock({ path: lockPath, timeoutMs: 0 }),
+    originalsLock: createFileLock({ path: originalsLockPath, timeoutMs: 0 }),
     ...options,
   };
   return {
@@ -59,6 +61,7 @@ const setup = (t, options = {}) => {
     cleared,
     recordPath,
     lockPath,
+    originalsLockPath,
     queue: injected.queue,
     mv: (...args) => mv(s3.client, 'bucket', args, injected),
     rm: (...args) => rm(s3.client, 'bucket', args, injected),
@@ -257,4 +260,12 @@ test('a damaged queue is reported without failing the finished mv or rm of a fil
 
   assert.equal(s3.printed('warn').match(/pending-originals\.json is damaged/g).length, 2);
   assert.equal(process.exitCode, 1);
+});
+
+test('an album is not moved or removed while originals are being uploaded', async (t) => {
+  const s3 = setup(t);
+  writeFileSync(s3.originalsLockPath, String(process.pid));
+
+  await assert.rejects(s3.mv('a', 'c'), /originals are being uploaded/);
+  await assert.rejects(s3.rm('a'), /originals are being uploaded/);
 });

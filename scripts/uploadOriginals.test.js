@@ -316,3 +316,17 @@ test('the retry options reach the upload', async (t) => {
 
   assert.equal(given, retry);
 });
+
+test('a staged copy that cannot be removed is still noted at the end', async (t) => {
+  const { queue, file, options } = await setUp(t);
+  await queued(queue, 'italy/a.jpg', file('staged/1/a.jpg'));
+  const outcomes = [];
+
+  await uploadOriginals({
+    ...options,
+    removeStaged: async () => { throw new Error('EPERM'); },
+    hooks: { onFinish: (item, outcome) => outcomes.push(outcome) },
+  });
+
+  assert.deepEqual(outcomes, [{ note: 'staged copy not removed: EPERM' }]);
+});

@@ -90,7 +90,7 @@ const run = async () => {
   }
 
   const release = await lockOriginals().catch((error) => {
-    throw new Error(`Originals are already being uploaded. Try again when that is done.\n${error.message}`, { cause: error });
+    throw new Error(`Originals are already being uploaded, or an album is being renamed or deleted. Try again when that is done.\n${error.message}`, { cause: error });
   });
   try {
     await drain(queue, concurrency);

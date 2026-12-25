@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import { PassThrough, Readable } from 'stream';
 import { setImmediate as nextTurn, setTimeout as delay } from 'timers/promises';
 import sharp from 'sharp';
@@ -34,19 +34,9 @@ const expired = () => new Error('Could not check the signed-in AWS account', {
 });
 
 // Everything that would reach AWS or the repo is replaced here, for every test.
-const setUp = (t, { objects = FALL, entries = [], ...overrides } = {}) => {
-  const root = tempDir(t);
-  const paths = {
-    queue: join(root, 'queue.json'),
-    state: join(root, 'state.json'),
-    staged: join(root, 'staged'),
-    record: join(root, 'rename.json'),
-    originalsLock: join(root, 'originals.lock'),
-  };
-  if (entries.length > 0) writeFileSync(paths.queue, JSON.stringify(entries));
-
+const setUp = async (t, { objects = FALL, entries = [], ...overrides } = {}) => {
+  const parent = tempDir(t);
   const s3 = createFakeS3(objects);
-  const queue = createPendingQueue({ path: paths.queue });
   const cleared = [];
   const publishes = [];
   // Called before each command. It may throw, or wait.
@@ -60,27 +50,48 @@ const setUp = (t, { objects = FALL, entries = [], ...overrides } = {}) => {
     },
   };
 
-  const deps = {
-    createClient: () => client,
-    bucketName: 'bucket',
-    publicUrl: 'https://photos.invalid',
-    queue,
-    recordPath: paths.record,
-    lockAlbums: createFileLock({ path: join(root, 'albums.lock'), timeoutMs: 0 }),
-    lockEdits: noLock,
-    lockOriginals: createFileLock({ path: paths.originalsLock, timeoutMs: 0 }),
-    clear: async (keys) => { cleared.push(...keys); },
-    publish: async () => { publishes.push(Date.now()); },
-    retry: { attempts: 2, baseDelayMs: 1 },
-    ...overrides,
+  // The admin of a project in that folder, not yet started.
+  const projectIn = (root) => {
+    const paths = {
+      queue: join(root, 'queue.json'),
+      state: join(root, 'state.json'),
+      staged: join(root, 'staged'),
+      record: join(root, 'rename.json'),
+    };
+    const lock = (name) => createFileLock({ path: join(root, name), timeoutMs: 0 });
+    const deps = {
+      createClient: () => client,
+      bucketName: 'bucket',
+      publicUrl: 'https://photos.invalid',
+      queue: createPendingQueue({ path: paths.queue }),
+      staging: createStaging({ dir: paths.staged, statePath: paths.state }),
+      recordPath: paths.record,
+      lockAdmin: lock('admin.lock'),
+      lockAlbums: lock('albums.lock'),
+      lockEdits: noLock,
+      lockOriginals: lock('originals.lock'),
+      clear: async (keys) => { cleared.push(...keys); },
+      publish: async () => { publishes.push(Date.now()); },
+      retry: { attempts: 2, baseDelayMs: 1 },
+      ...overrides,
+    };
+    return { root, paths, deps, service: createService(deps) };
   };
 
-  // As after closing the admin and opening it again.
-  const open = () => {
-    const staging = createStaging({ dir: paths.staged, statePath: paths.state });
-    return { staging, service: createService({ ...deps, staging }) };
+  const root = join(parent, 'project');
+  mkdirSync(root);
+  if (entries.length > 0) writeFileSync(join(root, 'queue.json'), JSON.stringify(entries));
+  const { paths, deps, service } = projectIn(root);
+  const { queue, staging } = deps;
+  await service.start();
+
+  // Closes the admin and opens it again.
+  const reopen = async () => {
+    await service.stop();
+    const next = projectIn(root);
+    await next.service.start();
+    return next;
   };
-  const { staging, service } = open();
 
   const stage = (key, { body = IMAGE, replace } = {}) => {
     const [album, filename] = key.split('/');
@@ -104,6 +115,7 @@ const setUp = (t, { objects = FALL, entries = [], ...overrides } = {}) => {
   };
 
   return {
+    parent,
     root,
     paths,
     s3,
@@ -112,7 +124,8 @@ const setUp = (t, { objects = FALL, entries = [], ...overrides } = {}) => {
     publishes,
     hooks,
     deps,
-    open,
+    projectIn,
+    reopen,
     staging,
     service,
     stage,
@@ -136,35 +149,38 @@ const refused = (status, code) => (error) => {
   return true;
 };
 
-// Holds back the first command that matches until it is let go.
+// Holds back the first command that matches until it is let go, or fails it then.
 const pause = (hooks, name, key) => {
   let release;
-  const released = new Promise((resolve) => { release = resolve; });
+  let fail;
+  let isFirst = true;
+  const released = new Promise((resolve, reject) => { release = resolve; fail = reject; });
   let arrived;
   const reached = new Promise((resolve) => { arrived = resolve; });
   hooks.onSend = async (command, target) => {
-    if (command !== name || target !== key) return;
+    if (!isFirst || command !== name || target !== key) return;
+    isFirst = false;
     arrived();
     await released;
   };
-  return { reached, release };
+  return { reached, release, fail };
 };
 
 // ── set-up ────────────────────────────────────────────────────────────────────
 
-test('createService refuses to fall back on anything real', (t) => {
-  const { deps, staging } = setUp(t);
+test('createService refuses to fall back on anything real', async (t) => {
+  const { deps } = await setUp(t);
 
   assert.throws(() => createService(), /needs createClient/);
-  for (const name of Object.keys({ ...deps, staging }).filter(key => key !== 'retry')) {
-    assert.throws(() => createService({ ...deps, staging, [name]: undefined }), new RegExp(`needs ${name}\\.`));
+  for (const name of Object.keys(deps).filter(key => key !== 'retry')) {
+    assert.throws(() => createService({ ...deps, [name]: undefined }), new RegExp(`needs ${name}\\.`));
   }
 });
 
 // ── what may be added ─────────────────────────────────────────────────────────
 
 test('refuses unsupported files by name', async (t) => {
-  const { stage, folders } = setUp(t);
+  const { stage, folders } = await setUp(t);
 
   for (const name of ['a.cr3', 'a.HEIC', 'a.heic', 'a.tiff', 'a.xmp', 'jpg']) {
     await assert.rejects(stage(`fall/${name}`), (error) => refused(415)(error) && error.message.includes(name));
@@ -173,20 +189,17 @@ test('refuses unsupported files by name', async (t) => {
 });
 
 test('refuses file names with a slash, a leading dot or control characters', async (t) => {
-  const { service, folders } = setUp(t);
+  const { service, folders } = await setUp(t);
 
   for (const filename of ['x/a.jpg', '../a.jpg', '.a.jpg', '.web', 'a\n.jpg', 'a\0.jpg', 'a\u0085.jpg', '', undefined, `${'a'.repeat(252)}.jpg`]) {
     await assert.rejects(service.stagePhoto({ album: 'fall', filename, stream: Readable.from([IMAGE]) }), refused(400));
-  }
-  for (const album of ['', '..', '.web', 'fall/x', undefined]) {
-    await assert.rejects(service.stagePhoto({ album, filename: 'a.jpg', stream: Readable.from([IMAGE]) }), refused(400));
   }
   await assert.rejects(service.stagePhoto({ album: 'none', filename: 'a.jpg', stream: Readable.from([IMAGE]) }), refused(404));
   assert.deepEqual(folders(), []);
 });
 
 test('an existing file name needs replace', async (t) => {
-  const { stage, staging, folders } = setUp(t, { entries: [{ key: 'fall/waiting.jpg', localPath: '/photos/waiting.jpg' }] });
+  const { stage, staging, folders } = await setUp(t, { entries: [{ key: 'fall/waiting.jpg', localPath: '/photos/waiting.jpg' }] });
   await stage('fall/staged.jpg');
 
   for (const name of ['a.jpg', 'waiting.jpg', 'staged.jpg']) {
@@ -200,7 +213,7 @@ test('an existing file name needs replace', async (t) => {
 });
 
 test('an upload cancelled before copying starts is reported, not thrown at the program', async (t) => {
-  const { service, hooks, folders } = setUp(t);
+  const { service, hooks, folders } = await setUp(t);
   const stream = new PassThrough();
   hooks.onSend = () => delay(5);
 
@@ -211,10 +224,91 @@ test('an upload cancelled before copying starts is reported, not thrown at the p
   assert.deepEqual(folders(), []);
 });
 
+test('what is not an album is refused wherever one is named, and the live list is safe', async (t) => {
+  const { service, s3 } = await setUp(t, { objects: { ...FALL, 'data/photos.json': '{}', 'client/x.jpg': 'x' } });
+  const before = [...s3.objects.keys()];
+
+  for (const album of ['data', 'client', 'api', 'p', 'assets', '', '.', '..', '.web', 'fall/x', undefined]) {
+    const attempts = {
+      stage: () => service.stagePhoto({ album, filename: 'a.jpg', stream: Readable.from([IMAGE]) }),
+      upload: () => service.startUpload({ album, ids: ['x'] }),
+      rename: () => service.renameAlbum({ from: album, name: 'Autumn' }),
+      delete: () => service.deleteAlbum(album),
+    };
+    for (const [name, attempt] of Object.entries(attempts)) {
+      await assert.rejects(attempt(), refused(400), `${name} ${album}`);
+    }
+  }
+
+  assert.deepEqual([...s3.objects.keys()], before);
+});
+
+// ── opening and closing ───────────────────────────────────────────────────────
+
+test('nothing runs before start(), and createService leaves the disk alone', async (t) => {
+  const { projectIn, parent } = await setUp(t);
+  const root = join(parent, 'other');
+  mkdirSync(root);
+  mkdirSync(join(root, 'staged', '00000000-0000-4000-8000-000000000000'), { recursive: true });
+
+  const { service } = projectIn(root);
+
+  for (const [name, method] of Object.entries(service)) {
+    if (name !== 'start' && name !== 'stop') await assert.rejects(method({}), /has not been started/, name);
+  }
+  await service.stop();
+  assert.deepEqual([readdirSync(root), readdirSync(join(root, 'staged')).length], [['staged'], 1]);
+
+  await service.start();
+  assert.deepEqual(readdirSync(join(root, 'staged')), []);
+  await service.stop();
+  await assert.rejects(service.status(), /has not been started/);
+  assert.deepEqual(readdirSync(root), ['staged']);
+});
+
+test('a second admin is refused, and leaves what the first is copying', async (t) => {
+  const { service, projectIn, root, staging, folders } = await setUp(t);
+  const stream = new PassThrough();
+  const dropping = service.stagePhoto({ album: 'fall', filename: 'c.jpg', stream });
+  stream.write('first half, ');
+  await delay(5);
+  assert.equal(folders().length, 1);
+
+  const { service: second } = projectIn(root);
+  await assert.rejects(second.start(), (error) => refused(409, 'already-open')(error) && /already open/.test(error.message));
+  await second.stop();
+  await assert.rejects(second.start(), refused(409, 'already-open'));
+
+  stream.end('second half');
+  await dropping;
+  assert.equal(readFileSync(staging.uploads()[0].localPath, 'utf8'), 'first half, second half');
+
+  await service.stop();
+  await second.start();
+});
+
+test('after the project folder is renamed, nothing is removed and the originals upload', async (t) => {
+  const { service, upload, stage, parent, root, projectIn, finished, s3 } = await setUp(t);
+  await upload(['fall/c.jpg']);
+  const { id } = await stage('fall/d.jpg');
+  await service.stop();
+  const moved = join(parent, 'renamed');
+  renameSync(root, moved);
+
+  const { service: reopened, deps, paths } = projectIn(moved);
+  await reopened.start();
+  assert.equal(readdirSync(paths.staged).length, 2);
+
+  assert.equal((await finished(await reopened.startUpload({ album: 'fall', ids: [id] }), reopened)).state, 'done');
+  assert.equal((await finished(await reopened.startOriginals(), reopened)).state, 'done');
+  for (const key of ['fall/c.jpg', 'fall/d.jpg']) assert.deepEqual(s3.objects.get(key), IMAGE);
+  assert.deepEqual([deps.queue.load(), readdirSync(paths.staged)], [[], []]);
+});
+
 // ── state ─────────────────────────────────────────────────────────────────────
 
 test('state describes albums, photos and what is waiting', async (t) => {
-  const context = setUp(t, { objects: { ...FALL, 'favorites.json': '["fall/b.jpg"]', 'album-covers.json': '{"fall":"b.jpg"}' } });
+  const context = await setUp(t, { objects: { ...FALL, 'favorites.json': '["fall/b.jpg"]', 'album-covers.json': '{"fall":"b.jpg"}' } });
   const localPath = join(context.root, 'c.jpg');
   writeFileSync(localPath, '12345');
   context.s3.objects.set('fall/.web/c.jpg', Buffer.from('web c'));
@@ -247,7 +341,7 @@ test('state describes albums, photos and what is waiting', async (t) => {
 });
 
 test('status needs no AWS', async (t) => {
-  const { service } = setUp(t, { createClient: () => { throw new Error('no AWS here'); } });
+  const { service } = await setUp(t, { createClient: () => { throw new Error('no AWS here'); } });
 
   assert.deepEqual(Object.keys(await service.status()).sort(),
     ['interrupted', 'jobs', 'originals', 'publish', 'stagedBytes', 'unfinishedRename']);
@@ -257,13 +351,12 @@ test('status needs no AWS', async (t) => {
 // ── uploading ─────────────────────────────────────────────────────────────────
 
 test('a draft appears in state, then becomes an album after its first upload', async (t) => {
-  const { service, album, upload, staging, s3, open } = setUp(t);
+  const { service, album, upload, staging, s3 } = await setUp(t);
 
   assert.deepEqual(await service.createAlbum('2026 Winter'), { slug: '2026-winter' });
   assert.deepEqual(await album('2026-winter'), {
     id: '2026-winter', name: 'Winter', year: '2026', count: 0, cover: null, draft: true, waiting: 0, missingOriginals: 0, photos: [],
   });
-  assert.equal((await open().service.state()).albums.length, 2);
 
   await upload(['2026-winter/a.jpg']);
 
@@ -274,7 +367,7 @@ test('a draft appears in state, then becomes an album after its first upload', a
 });
 
 test('an album name must be new and usable', async (t) => {
-  const { service } = setUp(t, { entries: [{ key: 'left-over/a.jpg', localPath: '/photos/a.jpg' }] });
+  const { service } = await setUp(t, { entries: [{ key: 'left-over/a.jpg', localPath: '/photos/a.jpg' }] });
   await service.createAlbum('Winter');
 
   for (const name of ['Fall', ' FALL ', 'winter', 'Left over']) {
@@ -284,7 +377,7 @@ test('an album name must be new and usable', async (t) => {
 });
 
 test('a finished batch publishes once', async (t) => {
-  const { upload, publishes, published, queue, service, staging, json } = setUp(t);
+  const { upload, publishes, published, queue, service, staging, json } = await setUp(t);
 
   const job = await upload(['fall/c.jpg', 'fall/d.jpg']);
   await published();
@@ -304,7 +397,7 @@ test('a finished batch publishes once', async (t) => {
 });
 
 test('a batch with a failure does not publish, says why, and its failed photos can be started again', async (t) => {
-  const { service, s3, stage, finished, published, publishes, queue } = setUp(t);
+  const { service, s3, stage, finished, published, publishes, queue } = await setUp(t);
   const { id: good } = await stage('fall/c.jpg');
   const { id: bad } = await stage('fall/d.jpg');
   s3.failOn('PutObjectCommand', 'fall/.web/d.jpg', new Error('socket hang up'));
@@ -312,7 +405,7 @@ test('a batch with a failure does not publish, says why, and its failed photos c
   const first = await finished(await service.startUpload({ album: 'fall', ids: [good, bad] }));
 
   assert.deepEqual([first.state, first.done, first.code], ['failed', 1, undefined]);
-  assert.match(first.message, /Not published: 1 photo\(s\) failed/);
+  assert.match(first.message, /Not published\. 1 photo\(s\) failed/);
   assert.deepEqual(first.items.map(({ id, state, error }) => [id, state, error]), [[good, 'done', null], [bad, 'failed', 'socket hang up']]);
   assert.equal(publishes.length, 0);
   assert.deepEqual((await service.status()).interrupted, [{ id: bad, key: 'fall/d.jpg' }]);
@@ -329,14 +422,14 @@ test('a batch with a failure does not publish, says why, and its failed photos c
 });
 
 test('photos whose camera details were not saved stay staged, and are put right by starting again', async (t) => {
-  const { service, s3, stage, finished, publishes, published, json } = setUp(t);
+  const { service, s3, stage, finished, publishes, published, json } = await setUp(t);
   const { id } = await stage('fall/c.jpg');
   s3.failOn('PutObjectCommand', 'exif-cache.json', new Error('socket hang up'));
 
   const job = await finished(await service.startUpload({ album: 'fall', ids: [id] }));
 
   assert.equal(job.state, 'failed');
-  assert.match(job.message, /camera details could not be saved: socket hang up/);
+  assert.match(job.message, /Not published\. The camera details could not be saved: socket hang up/);
   assert.deepEqual((await service.status()).interrupted, [{ id, key: 'fall/c.jpg' }]);
 
   s3.failOn('PutObjectCommand', 'exif-cache.json', null);
@@ -347,7 +440,7 @@ test('photos whose camera details were not saved stay staged, and are put right 
 });
 
 test('an album held back for an older photo says what to do', async (t) => {
-  const { upload, publishes } = setUp(t, { objects: { ...FALL, 'exif-cache.json': '{"fall/a.jpg":{}}' } });
+  const { upload, publishes } = await setUp(t, { objects: { ...FALL, 'exif-cache.json': '{"fall/a.jpg":{}}' } });
 
   const job = await upload(['fall/c.jpg']);
 
@@ -357,7 +450,7 @@ test('an album held back for an older photo says what to do', async (t) => {
 });
 
 test('only photos that are staged for the album can be started, and each only once', async (t) => {
-  const { service, stage, hooks, finished, staging } = setUp(t);
+  const { service, stage, hooks, finished, staging } = await setUp(t);
   const { id } = await stage('fall/c.jpg');
   await service.createAlbum('Winter');
 
@@ -380,11 +473,11 @@ test('only photos that are staged for the album can be started, and each only on
 });
 
 test('replacing a photo clears its old small copies from the CDN, and a failure there is a warning', async (t) => {
-  const { upload, cleared } = setUp(t);
+  const { upload, cleared } = await setUp(t);
   assert.equal((await upload(['fall/a.jpg'], { replace: true })).state, 'done');
   assert.deepEqual(cleared, ['fall/.thumbnails/a.jpg', 'fall/.web/a.jpg']);
 
-  const failing = setUp(t, { clear: async () => { throw new Error('Throttling'); } });
+  const failing = await setUp(t, { clear: async () => { throw new Error('Throttling'); } });
   const job = await failing.upload(['fall/a.jpg'], { replace: true });
   assert.equal(job.state, 'done');
   assert.match(job.message, /CDN could not be cleared: Throttling/);
@@ -393,16 +486,150 @@ test('replacing a photo clears its old small copies from the CDN, and a failure 
   assert.match((await failing.service.deleteAlbum('autumn')).warning, /Throttling/);
 });
 
+test('two batches in one album are checked and published once, by the last to finish', async (t) => {
+  const { service, stage, hooks, finished, published, publishes } = await setUp(t);
+  const { id: c } = await stage('fall/c.jpg');
+  const { id: d } = await stage('fall/d.jpg');
+
+  // The first has its photo in S3, and its camera details not yet saved.
+  const { reached, release } = pause(hooks, 'GetObjectCommand', 'exif-cache.json');
+  const first = await service.startUpload({ album: 'fall', ids: [c] });
+  await reached;
+  const second = await finished(await service.startUpload({ album: 'fall', ids: [d] }));
+
+  assert.deepEqual([second.state, second.message, publishes.length], ['done', null, 0]);
+  release();
+  // Only the newest finished job is kept, but a running one always is.
+  const last = await finished(first);
+  await published();
+  assert.deepEqual([last.state, last.message, publishes.length], ['done', null, 1]);
+  assert.deepEqual((await service.status()).interrupted, []);
+});
+
+test('a batch that begins and ends while another is being checked does not make it fail', async (t) => {
+  const { service, stage, hooks, finished, published, publishes } = await setUp(t);
+  const { id: c } = await stage('fall/c.jpg');
+  const { id: d } = await stage('fall/d.jpg');
+  // The second read of the camera details is the check. It has been answered,
+  // without the second batch, before that batch begins.
+  let reads = 0;
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  let arrived;
+  const reached = new Promise((resolve) => { arrived = resolve; });
+  hooks.onSend = async (name, key) => {
+    if (name !== 'ListObjectsV2Command' || key !== 'fall/') return;
+    reads += 1;
+    if (reads !== 2) return;
+    arrived();
+    await released;
+  };
+
+  const first = await service.startUpload({ album: 'fall', ids: [c] });
+  await reached;
+  const second = await finished(await service.startUpload({ album: 'fall', ids: [d] }));
+  release();
+
+  assert.equal(second.state, 'done');
+  assert.deepEqual([(await finished(first)).state, (await finished(first)).message], ['done', null]);
+  await published();
+  assert.equal(publishes.length, 1);
+});
+
+test('when the last of two batches fails, it says the album was not published and why', async (t) => {
+  const { service, stage, hooks, finished, publishes } = await setUp(t);
+  const { id: c } = await stage('fall/c.jpg');
+  const { id: d } = await stage('fall/d.jpg');
+
+  const { reached, fail } = pause(hooks, 'PutObjectCommand', 'fall/.web/c.jpg');
+  const first = await service.startUpload({ album: 'fall', ids: [c] });
+  await reached;
+  hooks.onSend = ((paused) => async (name, key) => {
+    if (name === 'PutObjectCommand' && key === 'fall/.web/c.jpg') throw new Error('socket hang up');
+    return paused(name, key);
+  })(hooks.onSend);
+  assert.equal((await finished(await service.startUpload({ album: 'fall', ids: [d] }))).state, 'done');
+  fail(new Error('socket hang up'));
+
+  const last = await finished(first);
+  assert.equal(last.state, 'failed');
+  assert.match(last.message, /^Not published\. 1 photo\(s\) failed/);
+  assert.equal(publishes.length, 0);
+  assert.deepEqual((await service.status()).interrupted, [{ id: c, key: 'fall/c.jpg' }]);
+});
+
+test('a batch that fails before another ends leaves publishing to that one', async (t) => {
+  const { service, stage, s3, hooks, finished, published, publishes } = await setUp(t);
+  const { id: c } = await stage('fall/c.jpg');
+  const { id: d } = await stage('fall/d.jpg');
+  s3.failOn('PutObjectCommand', 'fall/.web/d.jpg', new Error('socket hang up'));
+
+  const { reached, release } = pause(hooks, 'PutObjectCommand', 'fall/.web/c.jpg');
+  const first = await service.startUpload({ album: 'fall', ids: [c] });
+  await reached;
+  const failed = await finished(await service.startUpload({ album: 'fall', ids: [d] }));
+  assert.equal(failed.state, 'failed');
+  // Whether the album is published is not yet known.
+  assert.match(failed.message, /^1 photo\(s\) failed/);
+  release();
+
+  assert.equal((await finished(first)).state, 'done');
+  await published();
+  assert.equal(publishes.length, 1);
+});
+
+test('an edit made while photos upload is published after them, once', async (t) => {
+  const { service, stage, hooks, finished, published, publishes, json } = await setUp(t, { objects: { ...FALL, 'other/.web/a.jpg': 'web' } });
+  const { id } = await stage('fall/c.jpg');
+  const { reached, release } = pause(hooks, 'PutObjectCommand', 'fall/.web/c.jpg');
+  const started = await service.startUpload({ album: 'fall', ids: [id] });
+  await reached;
+
+  await service.setFavorite({ key: 'fall/a.jpg', favorite: true });
+  await service.setCover('other/a.jpg');
+  await service.publish();
+  await delay(5);
+
+  assert.deepEqual(json('favorites.json'), ['fall/a.jpg']);
+  const { publish } = await service.status();
+  assert.equal(publish.state, 'running');
+  assert.match(publish.message, /Waiting for photos to finish uploading/);
+  assert.equal(publishes.length, 0);
+  release();
+
+  await finished(started);
+  assert.deepEqual(await published(), { state: 'idle', message: null });
+  assert.equal(publishes.length, 1);
+});
+
+test('an edit made during a batch that fails is still published', async (t) => {
+  const { service, stage, hooks, finished, published, publishes, s3 } = await setUp(t);
+  s3.failOn('PutObjectCommand', 'fall/.web/c.jpg', new Error('socket hang up'));
+  const { id } = await stage('fall/c.jpg');
+  const { reached, release } = pause(hooks, 'PutObjectCommand', 'fall/.thumbnails/c.jpg');
+  const started = await service.startUpload({ album: 'fall', ids: [id] });
+  await reached;
+  await service.setCover('fall/a.jpg');
+  release();
+
+  const job = await finished(started);
+  assert.equal(job.state, 'failed');
+  // It would not be true that the album was not published.
+  assert.match(job.message, /^1 photo\(s\) failed/);
+  await published();
+  assert.equal(publishes.length, 1);
+});
+
 // ── restarts, replacements and the sweep ──────────────────────────────────────
 
 test('an upload that stopped after its original was queued resumes without losing it', async (t) => {
-  const { stage, queue, staging, open, finished, folders } = setUp(t);
+  const { stage, queue, staging, reopen, finished, folders } = await setUp(t);
   const { id } = await stage('fall/c.jpg');
   const [{ key, localPath }] = staging.uploads();
   // The admin died before the upload left the record.
   await queue.add({ key, localPath });
 
-  const { service } = open();
+  const { service } = await reopen();
   assert.deepEqual((await service.status()).interrupted, [{ id, key }]);
 
   // The original is uploaded first, and its copy stays for the resumed upload.
@@ -416,7 +643,7 @@ test('an upload that stopped after its original was queued resumes without losin
 });
 
 test('discarding an upload whose original is queued keeps the copy', async (t) => {
-  const { service, stage, queue, staging, folders } = setUp(t);
+  const { service, stage, queue, staging, folders } = await setUp(t);
   const queued = await stage('fall/c.jpg');
   const other = await stage('fall/d.jpg');
   await queue.add({ key: 'fall/c.jpg', localPath: staging.uploads()[0].localPath });
@@ -428,17 +655,20 @@ test('discarding an upload whose original is queued keeps the copy', async (t) =
 });
 
 test('start-up removes copies that nothing refers to', async (t) => {
-  const { stage, staging, open, folders } = setUp(t);
+  const { service, stage, staging, reopen, folders } = await setUp(t);
   const { id } = await stage('fall/c.jpg');
   staging.finish((await stage('fall/d.jpg')).id);
 
-  open();
+  await service.createAlbum('Winter');
+
+  const { service: reopened } = await reopen();
 
   assert.deepEqual(folders(), [id]);
+  assert.deepEqual((await reopened.state()).albums.map(album => album.id), ['winter', 'fall']);
 });
 
 test('a photo replaced while its older original uploads keeps the newer one', async (t) => {
-  const { service, upload, hooks, finished, jobOf, queue, s3, folders } = setUp(t);
+  const { service, upload, hooks, finished, jobOf, queue, s3, folders } = await setUp(t);
   await upload(['fall/c.jpg']);
   const [older] = queue.load();
 
@@ -462,7 +692,7 @@ test('a photo replaced while its older original uploads keeps the newer one', as
 });
 
 test('a job that ends during another drop leaves the copy being written', async (t) => {
-  const { service, upload, staging } = setUp(t);
+  const { service, upload, staging } = await setUp(t);
   const stream = new PassThrough();
   const dropping = service.stagePhoto({ album: 'fall', filename: 'd.jpg', stream });
   stream.write('first half, ');
@@ -480,7 +710,7 @@ test('a job that ends during another drop leaves the copy being written', async 
 // ── originals ─────────────────────────────────────────────────────────────────
 
 test('only one originals job runs at a time, here or in a terminal', async (t) => {
-  const { service, upload, hooks, finished, deps, s3 } = setUp(t);
+  const { service, upload, hooks, finished, deps, s3 } = await setUp(t);
   await assert.rejects(service.startOriginals(), refused(400));
   await upload(['fall/c.jpg']);
 
@@ -503,7 +733,7 @@ test('only one originals job runs at a time, here or in a terminal', async (t) =
 });
 
 test('an original that is gone is reported, and one that fails stays waiting', async (t) => {
-  const { service, upload, finished, queue, s3, folders } = setUp(t, { entries: [{ key: 'fall/b.jpg', localPath: '/none/b.jpg' }] });
+  const { service, upload, finished, queue, s3, folders } = await setUp(t, { entries: [{ key: 'fall/b.jpg', localPath: '/none/b.jpg' }] });
   await upload(['fall/c.jpg']);
   s3.failOn('PutObjectCommand', 'fall/c.jpg', new Error('socket hang up'));
 
@@ -517,10 +747,26 @@ test('an original that is gone is reported, and one that fails stays waiting', a
   assert.equal(folders().length, 1);
 });
 
+test('a staged copy that could not be removed is noted on its photo', async (t) => {
+  const { upload, service, finished, queue } = await setUp(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  await upload(['fall/c.jpg']);
+  const folder = dirname(queue.load()[0].localPath);
+  chmodSync(folder, 0o500);
+
+  const job = await finished(await service.startOriginals());
+  chmodSync(folder, 0o700);
+
+  assert.equal(job.state, 'done');
+  assert.match(job.items[0].note, /staged copy not removed/);
+  // The sweep after the job tried again.
+  assert.ok(warn.mock.calls[0].arguments[0].includes(folder));
+});
+
 // ── one thing at a time ───────────────────────────────────────────────────────
 
 test('rename, delete and photo delete are refused while a job uses that album', async (t) => {
-  const { service, stage, upload, hooks, finished, s3 } = setUp(t, { objects: { ...FALL, 'other/.web/a.jpg': 'web' } });
+  const { service, stage, upload, hooks, finished, s3 } = await setUp(t, { objects: { ...FALL, 'other/.web/a.jpg': 'web' } });
   const refuseAll = async () => {
     await assert.rejects(service.renameAlbum({ from: 'fall', name: 'Autumn' }), refused(409, 'busy'));
     await assert.rejects(service.deleteAlbum('fall'), refused(409, 'busy'));
@@ -551,8 +797,58 @@ test('rename, delete and photo delete are refused while a job uses that album', 
   assert.deepEqual([...s3.objects.keys()].filter(key => key.startsWith('fall/')), []);
 });
 
+test('whole-album changes wait for originals that a terminal is uploading', async (t) => {
+  const { service, deps, s3 } = await setUp(t);
+  const before = [...s3.objects.keys()];
+  const unlock = await deps.lockOriginals();
+
+  await assert.rejects(service.renameAlbum({ from: 'fall', name: 'Autumn' }), (error) =>
+    refused(409, 'busy')(error) && /originals are being uploaded/.test(error.message));
+  await assert.rejects(service.deleteAlbum('fall'), refused(409, 'busy'));
+  assert.deepEqual([...s3.objects.keys()], before);
+  // A draft has nothing that an original could land in.
+  await service.createAlbum('Winter');
+  await service.deleteAlbum('winter');
+
+  unlock();
+  await service.renameAlbum({ from: 'fall', name: 'Autumn' });
+});
+
+test('another album can be renamed while this admin uploads originals, which keeps terminals out until both end', async (t) => {
+  const { service, upload, hooks, finished, deps } = await setUp(t, { objects: { ...FALL, 'other/a.jpg': 'original' } });
+  await upload(['fall/c.jpg']);
+  const originals = pause(hooks, 'PutObjectCommand', 'fall/c.jpg');
+  const job = await service.startOriginals();
+  await originals.reached;
+
+  const isPut = hooks.onSend;
+  const copy = pause(hooks, 'CopyObjectCommand', 'another/a.jpg');
+  const isCopy = hooks.onSend;
+  hooks.onSend = async (...command) => { await isPut(...command); await isCopy(...command); };
+  const renaming = service.renameAlbum({ from: 'other', name: 'Another' });
+  await copy.reached;
+  originals.release();
+  assert.equal((await finished(job)).state, 'done');
+  await assert.rejects(deps.lockOriginals(), { code: 'ELOCKED' });
+  copy.release();
+
+  assert.deepEqual(await renaming, { slug: 'another' });
+  (await deps.lockOriginals())();
+});
+
+test('renaming during a drop says that photos are being copied in', async (t) => {
+  const { service } = await setUp(t);
+  const stream = new PassThrough();
+  const dropping = service.stagePhoto({ album: 'fall', filename: 'c.jpg', stream });
+
+  await assert.rejects(service.renameAlbum({ from: 'fall', name: 'Autumn' }), (error) =>
+    refused(409, 'busy')(error) && /still being copied in/.test(error.message));
+  stream.end('photo');
+  await dropping;
+});
+
 test('nothing else touches an album being renamed, and its own rename is not called unfinished', async (t) => {
-  const { service, stage, hooks } = setUp(t);
+  const { service, stage, hooks } = await setUp(t);
   const { reached, release } = pause(hooks, 'CopyObjectCommand', 'autumn/a.jpg');
 
   const renaming = service.renameAlbum({ from: 'fall', name: 'Autumn' });
@@ -570,7 +866,7 @@ test('nothing else touches an album being renamed, and its own rename is not cal
 // ── albums ────────────────────────────────────────────────────────────────────
 
 test('a rename carries photos, waiting originals, staged uploads and drafts', async (t) => {
-  const { service, upload, stage, staging, queue, s3, publishes, published } = setUp(t);
+  const { service, upload, stage, staging, queue, s3, publishes, published } = await setUp(t);
   await upload(['fall/c.jpg']);
   await published();
   const { id } = await stage('fall/d.jpg');
@@ -587,7 +883,7 @@ test('a rename carries photos, waiting originals, staged uploads and drafts', as
 });
 
 test('renames that make no sense are refused', async (t) => {
-  const { service, s3 } = setUp(t);
+  const { service, s3 } = await setUp(t);
   await service.createAlbum('Winter');
   const before = [...s3.objects.keys()];
 
@@ -601,7 +897,7 @@ test('renames that make no sense are refused', async (t) => {
 });
 
 test('renaming or deleting a draft changes nothing in S3 and publishes nothing', async (t) => {
-  const { service, stage, staging, s3, hooks, publishes, folders, cleared } = setUp(t);
+  const { service, stage, staging, s3, hooks, publishes, folders, cleared } = await setUp(t);
   await service.createAlbum('Winter');
   await stage('winter/a.jpg');
   const before = [...s3.objects.keys()];
@@ -620,7 +916,7 @@ test('renaming or deleting a draft changes nothing in S3 and publishes nothing',
 });
 
 test('while a rename is unfinished, both albums are left alone until it is finished', async (t) => {
-  const { service, s3, stage, staging, album } = setUp(t);
+  const { service, s3, stage, staging, album } = await setUp(t);
   const { id } = await stage('fall/c.jpg');
   s3.failOn('DeleteObjectCommand', 'fall/a.jpg', new Error('socket hang up'));
   await assert.rejects(service.renameAlbum({ from: 'fall', name: 'Autumn' }), /stopped partway/);
@@ -652,7 +948,7 @@ test('while a rename is unfinished, both albums are left alone until it is finis
 // ── photos ────────────────────────────────────────────────────────────────────
 
 test('the last photo of an album can be deleted', async (t) => {
-  const { service, s3, album, published, publishes } = setUp(t);
+  const { service, s3, album, published, publishes } = await setUp(t);
 
   await service.deletePhoto('fall/a.jpg');
   await service.deletePhoto('fall/b.jpg');
@@ -664,7 +960,7 @@ test('the last photo of an album can be deleted', async (t) => {
 });
 
 test('deleting a photo also removes its waiting and staged originals', async (t) => {
-  const { service, upload, stage, queue, staging, folders } = setUp(t);
+  const { service, upload, stage, queue, staging, folders } = await setUp(t);
   await upload(['fall/c.jpg']);
   await stage('fall/c.jpg', { replace: true });
   assert.equal(folders().length, 2);
@@ -674,8 +970,46 @@ test('deleting a photo also removes its waiting and staged originals', async (t)
   assert.deepEqual([queue.load(), staging.uploads(), folders()], [[], [], []]);
 });
 
+test('a photo whose cleanup fails once is cleaned up by trying again', async (t) => {
+  const { service, hooks, json, published, publishes } = await setUp(t);
+  const { reached, fail } = pause(hooks, 'PutObjectCommand', 'exif-cache.json');
+
+  const deleting = service.deletePhoto('fall/a.jpg');
+  await reached;
+  fail(new Error('socket hang up'));
+
+  assert.deepEqual(await deleting, {});
+  await published();
+  assert.deepEqual(json('exif-cache.json'), { 'fall/b.jpg': {} });
+  assert.equal(publishes.length, 1);
+});
+
+test('a photo whose cleanup keeps failing is published as gone, and reported', async (t) => {
+  const { service, s3, album, published, publishes, stage, staging } = await setUp(t);
+  await stage('fall/a.jpg', { replace: true });
+  s3.failOn('PutObjectCommand', 'exif-cache.json', new Error('socket hang up'));
+
+  await assert.rejects(service.deletePhoto('fall/a.jpg'), (error) =>
+    refused(500)(error) && /is deleted, but.*socket hang up/s.test(error.message) && !/Delete it again/.test(error.message));
+
+  await published();
+  assert.equal(publishes.length, 1);
+  assert.deepEqual((await album('fall')).photos.map(({ key }) => key), ['fall/b.jpg']);
+  assert.deepEqual(staging.uploads(), []);
+});
+
+test('a photo that could not be deleted is not published as gone', async (t) => {
+  const { service, s3, publishes, album } = await setUp(t);
+  s3.failOn('DeleteObjectCommand', 'fall/a.jpg', new Error('socket hang up'));
+
+  await assert.rejects(service.deletePhoto('fall/a.jpg'), /socket hang up/);
+
+  assert.equal(publishes.length, 0);
+  assert.equal((await album('fall')).count, 2);
+});
+
 test('only a photo can be deleted or edited, never the files beside the albums', async (t) => {
-  const { service, s3 } = setUp(t);
+  const { service, s3 } = await setUp(t);
   const before = [...s3.objects.keys()];
 
   for (const key of ['exif-cache.json', 'a.jpg', 'fall/.web/a.jpg', 'fall/', 'data/photos.jpg', '.hidden/a.jpg', '', undefined, 7]) {
@@ -689,7 +1023,7 @@ test('only a photo can be deleted or edited, never the files beside the albums',
 });
 
 test('favorites and covers are saved, and setting one twice changes nothing', async (t) => {
-  const { service, json } = setUp(t);
+  const { service, json } = await setUp(t);
 
   await service.setFavorite({ key: 'fall/b.jpg', favorite: true });
   await service.setFavorite({ key: 'fall/b.jpg', favorite: true });
@@ -710,7 +1044,7 @@ const failingPublish = () => {
 
 test('a change that saved but failed to publish reports publish.state failed', async (t) => {
   const { publish, outcome } = failingPublish();
-  const { service, published, json } = setUp(t, { publish });
+  const { service, published, json } = await setUp(t, { publish });
 
   await service.setCover('fall/b.jpg');
 
@@ -727,20 +1061,19 @@ test('a change that saved but failed to publish reports publish.state failed', a
 
 test('publish() clears it', async (t) => {
   const { publish, outcome } = failingPublish();
-  const { service, published } = setUp(t, { publish });
+  const { service, published } = await setUp(t, { publish });
   await service.setCover('fall/b.jpg');
   assert.equal((await published()).state, 'failed');
 
   outcome.error = null;
   await service.publish();
-  assert.equal((await service.status()).publish.state, 'running');
 
   assert.deepEqual(await published(), { state: 'idle', message: null });
 });
 
 test('an earlier publish that fails late does not hide a later one', async (t) => {
   const settle = [];
-  const { service } = setUp(t, { publish: () => new Promise((resolve, reject) => { settle.push({ resolve, reject }); }) });
+  const { service } = await setUp(t, { publish: () => new Promise((resolve, reject) => { settle.push({ resolve, reject }); }) });
   await service.publish();
   await service.publish();
 
@@ -755,22 +1088,23 @@ test('an earlier publish that fails late does not hide a later one', async (t) =
 // ── damage and sign-in ────────────────────────────────────────────────────────
 
 test('a damaged queue stops uploads and leaves staged copies alone', async (t) => {
-  const { service, stage, staging, paths, open, folders } = setUp(t);
+  const { service, stage, staging, paths, reopen, folders } = await setUp(t);
   const { id } = await stage('fall/c.jpg');
   staging.finish((await stage('fall/d.jpg')).id);
   const before = folders();
   writeFileSync(paths.queue, '[{"key": "fa');
   const naming = (error) => error.status === 500 && error.message.includes(paths.queue);
 
-  const { service: reopened } = open();
   for (const attempt of [
     () => stage('fall/e.jpg'),
     () => service.startUpload({ album: 'fall', ids: [id] }),
     () => service.startOriginals(),
     () => service.discardUploads([id]),
     () => service.deletePhoto('fall/a.jpg'),
-    () => reopened.status(),
+    () => service.status(),
   ]) await assert.rejects(attempt(), naming);
+  const { service: reopened } = await reopen();
+  await assert.rejects(reopened.status(), naming);
 
   assert.deepEqual(folders(), before);
   assert.equal(staging.uploads().length, 1);
@@ -778,7 +1112,7 @@ test('a damaged queue stops uploads and leaves staged copies alone', async (t) =
 });
 
 test('a full disk is reported by name, with nothing kept', async (t) => {
-  const { service, folders, staging } = setUp(t);
+  const { service, folders, staging } = await setUp(t);
   const stream = Readable.from((async function* chunks() {
     yield Buffer.from('half');
     throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
@@ -790,11 +1124,13 @@ test('a full disk is reported by name, with nothing kept', async (t) => {
 
 test('an expired sign-in maps to 401 and the next call after signing in works', async (t) => {
   let signedIn = false;
-  const context = setUp(t);
-  const { deps, staging } = context;
+  const context = await setUp(t);
+  const { deps } = context;
   // A client keeps the sign-in it was made with.
   const createClient = () => (signedIn ? deps.createClient() : { ...deps.createClient(), send: async () => { throw expired(); } });
-  const service = createService({ ...deps, staging, createClient });
+  await context.service.stop();
+  const service = createService({ ...deps, createClient });
+  await service.start();
 
   for (const attempt of [
     () => service.state(),
@@ -813,7 +1149,7 @@ test('an expired sign-in maps to 401 and the next call after signing in works', 
 });
 
 test('a job hit by an expired sign-in keeps everything staged and can be started again', async (t) => {
-  const { service, stage, hooks, finished, published, publishes, queue, folders } = setUp(t);
+  const { service, stage, hooks, finished, published, publishes, queue, folders } = await setUp(t);
   const ids = [(await stage('fall/c.jpg')).id, (await stage('fall/d.jpg')).id];
   let sends = 0;
   let saved = false;
@@ -860,7 +1196,7 @@ test('a job hit by an expired sign-in keeps everything staged and can be started
 });
 
 test('at most 20 jobs are kept', async (t) => {
-  const { service, finished } = setUp(t);
+  const { service, finished } = await setUp(t);
   for (let i = 0; i < 22; i += 1) {
     const { slug } = await service.createAlbum(`Album ${i}`);
     const { id } = await service.stagePhoto({ album: slug, filename: 'a.jpg', stream: Readable.from([IMAGE]) });

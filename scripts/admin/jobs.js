@@ -6,59 +6,6 @@ import { uploadOriginals } from '../uploadOriginals.js';
 import { checkAndPublish, uploadPhotos } from '../uploadPhotos.js';
 import { AdminError, isSignInError, toAdminError } from './errors.js';
 
-// ── who is using which album ──────────────────────────────────────────────────
-
-const overlap = (a, b) => [...a].some(value => b.has(value));
-
-const conflicts = (a, b) => overlap(a.albums, b.albums) && (
-  [a.kind, b.kind].includes('album')
-  || (a.kind === 'job' && b.kind === 'delete')
-  || (a.kind === 'delete' && b.kind === 'job')
-  || overlap(a.keys, b.keys)
-);
-
-const BUSY = {
-  album: 'This album is being renamed or deleted.',
-  job: 'Photos in this album are being uploaded.',
-};
-
-// Notes what is under way, so that something it would clash with is refused:
-//
-// - `album`, a change to a whole album, clashes with anything in that album
-// - `delete`, of one photo, clashes with a `job` in its album
-// - anything clashes with another that names one of the same photo keys
-//
-// A job names the photos it is uploading, but one that uploads originals does
-// not: a newer version of a photo may be added meanwhile.
-export const createHolds = () => {
-  const held = new Set();
-
-  const hold = ({ kind, albums, keys = [] }) => {
-    const wanted = { kind, albums: new Set(albums), keys: new Set(keys) };
-    const other = [...held].find(existing => conflicts(existing, wanted));
-    if (other) {
-      throw new AdminError(`${BUSY[other.kind] ?? 'This photo is already being changed.'} Try again when that is done.`, {
-        status: 409, code: 'busy',
-      });
-    }
-    held.add(wanted);
-    return () => { held.delete(wanted); };
-  };
-
-  return {
-    hold,
-    during: async (options, work) => {
-      const release = hold(options);
-      try {
-        return await work();
-      } finally {
-        release();
-      }
-    },
-    isWholeAlbumHeld: (album) => [...held].some(({ kind, albums }) => kind === 'album' && albums.has(album)),
-  };
-};
-
 // ── jobs ──────────────────────────────────────────────────────────────────────
 
 const MAX_JOBS = 20;
@@ -79,12 +26,15 @@ const createHooks = (job) => {
 
   return {
     fail,
+    failUnfinished: (error) => {
+      for (const item of job.items.filter(({ state }) => ['waiting', 'running'].includes(state))) fail(item, error);
+    },
     onStart: (item) => { itemOf(item).state = 'running'; },
     onNote: (item, note) => { itemOf(item).note = note; },
     onProgress: (item, bytes) => { job.loaded.set(item.key, bytes); },
-    onFinish: (item, { error } = {}) => {
+    onFinish: (item, { error, note = null } = {}) => {
       if (error) fail(item, error);
-      else Object.assign(itemOf(item), { state: 'done', note: null });
+      else Object.assign(itemOf(item), { state: 'done', note });
     },
   };
 };
@@ -113,7 +63,7 @@ export const createJobs = () => {
     try {
       outcome = await work(hooks);
     } catch (error) {
-      for (const item of job.items.filter(({ state }) => ['waiting', 'running'].includes(state))) hooks.fail(item, error);
+      hooks.failUnfinished(error);
       outcome = { error, message: toAdminError(error).message };
     }
 
@@ -164,7 +114,9 @@ const failuresIn = (results) => results.filter(({ error }) => error).map(({ erro
 // The expired sign-in if there is one, as it is what has to be put right first.
 const mainError = (errors) => errors.find(isSignInError) ?? errors.find(Boolean);
 
-export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming, publishSoon }) => {
+// `lockOriginals` may be held by a whole-album action in this process too, whose
+// albums are kept apart from the job's by `holds`.
+export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming, publishing, lockOriginals }) => {
   const { createClient, bucketName, queue, staging, clear } = deps;
   // Trying again cannot help until the person has signed in.
   const retry = { ...deps.retry, shouldRetry: (error) => !isSignInError(error) };
@@ -177,8 +129,8 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
     try {
       staging.sweep([...queue.load(), ...sending]);
     } catch {
-      // Copies left behind only cost disk space. If this is because the queue or
-      // the record is damaged, reading the state reports it.
+      // The queue or the record is damaged, which reading the state reports. Until
+      // it is repaired, nothing says which copies are still needed.
     }
   };
 
@@ -190,7 +142,16 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
 
   // ── new photos ──────────────────────────────────────────────────────────────
 
-  const sendPhotos = async ({ album, records, hooks }) => {
+  // The batches whose photos are not all in S3 yet, with their camera details.
+  const uploading = new Set();
+  // Album → the batch that began last.
+  const newest = new Map();
+  const isAlbumUploading = (album) => [...uploading].some(batch => batch.album === album);
+
+  // Only the last batch to finish in an album checks and publishes it. To an
+  // earlier one, photos that another is still sending would look incomplete.
+  const sendPhotos = async ({ batch, hooks }) => {
+    const { album, records } = batch;
     const client = createClient();
     const present = logicalPhotoKeys([...await listAlbumKeys(client, bucketName, album)]);
 
@@ -205,6 +166,8 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
       updateExif: storesFor(client).exif.update,
       retry,
     });
+    uploading.delete(batch);
+
     const failures = failuresIn(results);
     const uploaded = results.filter(({ error }) => !error).map(({ item }) => item);
     const warning = cdnError && cdnWarning(cdnError);
@@ -215,43 +178,59 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
       for (const { id } of uploaded) staging.finish(id);
       if (uploaded.length > 0) staging.removeDraft(album);
     };
+    const failed = (error, reason) => ({ error, message: lines(heldBack(album, reason), warning) });
+    const succeeded = () => {
+      finish();
+      return { message: warning ?? null };
+    };
 
     if (!exifSaved) {
-      return {
-        error: mainError([...failures, exifError]),
-        message: lines(`Not published: the camera details could not be saved: ${toAdminError(exifError).message}`
-          + '\nUpload these photos again.', warning),
-      };
+      return failed(
+        mainError([...failures, exifError]),
+        `The camera details could not be saved: ${toAdminError(exifError).message}\nUpload these photos again.`,
+      );
     }
 
     if (failures.length > 0) {
       finish();
       const error = mainError(failures);
-      return {
-        error,
-        message: lines(
-          `Not published: ${failures.length} photo(s) failed. Try those again, or discard them and publish.`,
-          isSignInError(error) && toAdminError(error).message,
-          warning,
-        ),
-      };
+      return failed(error, lines(
+        `${failures.length} photo(s) failed. Try those again, or discard them and publish.`,
+        isSignInError(error) && toAdminError(error).message,
+      ));
     }
 
+    if (isAlbumUploading(album)) return succeeded();
+    const newestAtCheck = newest.get(album);
     const { published, reason, checkError } = await checkAndPublish({
-      client, bucketName, album, failureCount: 0, exifSaved, publish: async () => publishSoon(),
+      client, bucketName, album, failureCount: 0, exifSaved, publish: async () => publishing.soon(),
     });
+    // A batch that began during the check may have been seen half done. It makes a
+    // check of its own.
+    if (published || newest.get(album) !== newestAtCheck) return succeeded();
     if (checkError) {
-      return {
-        error: checkError,
-        message: lines(`Not published: the album could not be checked: ${toAdminError(checkError).message}`
-          + '\nUpload these photos again.', warning),
-      };
+      return failed(
+        checkError,
+        `The album could not be checked: ${toAdminError(checkError).message}\nUpload these photos again.`,
+      );
     }
-
     finish();
-    return published
-      ? { message: warning ?? null }
-      : { error: new Error(reason), message: lines(`Not published: ${reason}`, warning) };
+    return failed(new Error(reason), reason);
+  };
+
+  // The album may still be published, by another batch or with an edit that is
+  // waiting for this one to end.
+  const heldBack = (album, reason) =>
+    (isAlbumUploading(album) || publishing.isWaiting() ? reason : `Not published. ${reason}`);
+
+  const runPhotos = async ({ batch, hooks }) => {
+    try {
+      return await sendPhotos({ batch, hooks });
+    } catch (error) {
+      uploading.delete(batch);
+      hooks.failUnfinished(error);
+      return { error, message: heldBack(batch.album, toAdminError(error).message) };
+    }
   };
 
   const startPhotos = ({ album, ids }) => {
@@ -274,16 +253,24 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
       throw error;
     }
 
+    const batch = { album, records };
+    uploading.add(batch);
+    newest.set(album, batch);
+    // An album being uploaded would be published incomplete, whatever the change
+    // that asked for it.
+    const resumePublishing = publishing.pause();
+
     const jobId = jobs.start({
       kind: 'photos',
       album,
       items: records,
       work: async (hooks) => {
         try {
-          return await sendPhotos({ album, records, hooks });
+          return await runPhotos({ batch, hooks });
         } finally {
           release();
           sweep();
+          resumePublishing();
         }
       },
     });
@@ -327,24 +314,26 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
     };
   };
 
-  const lockOriginals = async () => {
-    const busy = (cause) => new AdminError('Originals are already being uploaded, here or in a terminal.', {
-      status: 409, code: 'busy', cause,
-    });
-    try {
-      return await deps.lockOriginals();
-    } catch (error) {
-      throw error.code === 'ELOCKED' ? busy(error) : error;
-    }
-  };
+  const busy = (cause) => new AdminError('Originals are already being uploaded, here or in a terminal.', {
+    status: 409, code: 'busy', cause,
+  });
+
+  let isSending = false;
 
   const startOriginals = async () => {
-    const unlock = await lockOriginals();
+    // The lock alone does not keep a second job out, as it is shared here.
+    if (isSending) throw busy();
+    isSending = true;
+
+    const ends = [() => { isSending = false; }];
+    const end = () => { for (const step of ends.reverse()) step(); };
     try {
+      ends.push(await lockOriginals().catch((error) => { throw error.code === 'ELOCKED' ? busy(error) : error; }));
+
       const entries = queue.load();
       if (entries.length === 0) throw new AdminError('No originals are waiting.', { status: 400 });
 
-      const release = holds.hold({ kind: 'job', albums: entries.map(({ key }) => albumSlugFromKey(key)) });
+      ends.push(holds.hold({ kind: 'job', albums: entries.map(({ key }) => albumSlugFromKey(key)) }));
       sending = entries;
       const jobId = jobs.start({
         kind: 'originals',
@@ -354,15 +343,14 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
             return await sendOriginals({ entries, hooks });
           } finally {
             sending = [];
-            release();
-            unlock();
+            end();
             sweep();
           }
         },
       });
       return { jobId };
     } catch (error) {
-      unlock();
+      end();
       throw error;
     }
   };

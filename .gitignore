@@ -43,6 +43,9 @@ public/albums.json
 .staged-originals/
 .admin-state.json*
 
+# Held while the admin is open
+.admin.lock*
+
 # CDK output
 infra/cdk.out
 

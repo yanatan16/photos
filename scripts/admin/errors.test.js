@@ -13,6 +13,8 @@ test('a sign-in error is found however deeply it is wrapped', () => {
     assert.equal(mapped.code, 'sign-in');
     assert.equal(mapped.command, 'aws sso login --profile personal');
     assert.equal(mapped.cause, wrapped);
+    // Being offline looks the same, so the text says what actually happened.
+    assert.match(mapped.message, /may have expired[\s\S]*offline[\s\S]*stopped partway/);
   }
 });
 

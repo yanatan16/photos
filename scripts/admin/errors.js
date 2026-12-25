@@ -41,7 +41,9 @@ const hasCode = (error, code) => chainOf(error).some(link => link.code === code)
 export const toAdminError = (error) => {
   if (error instanceof AdminError) return error;
   if (isSignInError(error)) {
-    return new AdminError('The AWS sign-in is missing or has expired. Sign in, then try again.', {
+    // Being offline can look the same, so the original message is kept.
+    return new AdminError('AWS could not confirm the sign-in. It may have expired, or this Mac may be offline. '
+      + `Sign in, then try again.\n${error.message}`, {
       status: 401, code: 'sign-in', command: SIGN_IN_COMMAND, cause: error,
     });
   }

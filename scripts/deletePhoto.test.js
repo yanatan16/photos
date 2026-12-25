@@ -110,3 +110,12 @@ test('deletePhoto changes nothing in an album that is half renamed', async (t) =
   for (const key of OBJECTS) assert.equal(s3.objects.has(key), true);
   assert.deepEqual(removed, []);
 });
+
+test('only an error after the files are gone is marked so', async (t) => {
+  const failing = { load: () => [], remove: async () => { throw new Error('ENOSPC'); } };
+  await assert.rejects(setup(t, { queue: failing }).run(), { filesDeleted: true });
+
+  const { s3, run } = setup(t);
+  s3.failOn('DeleteObjectCommand', 'a/.web/x.jpg', new Error('socket hang up'));
+  await assert.rejects(run(), (error) => error.filesDeleted === undefined);
+});

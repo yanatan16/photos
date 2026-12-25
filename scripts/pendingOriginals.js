@@ -1,6 +1,8 @@
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
+import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { createExclusive, createFileLock } from './fileLock.js';
+import { fromStoredPath, toStoredPath } from './storedPaths.js';
 
 // ── location ──────────────────────────────────────────────────────────────────
 
@@ -28,8 +30,11 @@ export const parsePending = (text) => {
 
 // ── queue ─────────────────────────────────────────────────────────────────────
 
+// `root` is the folder that stored paths are relative to: the project, where the
+// queue itself is.
 export const createPendingQueue = ({
   path = PENDING_PATH,
+  root = dirname(resolve(path)),
   write = writeFileSync,
   rename = renameSync,
 } = {}) => {
@@ -44,7 +49,7 @@ export const createPendingQueue = ({
       throw error;
     }
     try {
-      return parsePending(text);
+      return parsePending(text).map(entry => ({ ...entry, localPath: fromStoredPath(root, entry.localPath) }));
     } catch (error) {
       throw new Error(`The queue of originals at ${path} is damaged: ${error.message}. Repair it by hand.`);
     }
@@ -53,8 +58,9 @@ export const createPendingQueue = ({
   // Renamed into place, so that a reader never sees half a file.
   const save = (entries) => {
     const temporary = `${path}.${process.pid}.tmp`;
+    const stored = entries.map(entry => ({ ...entry, localPath: toStoredPath(root, entry.localPath) }));
     try {
-      write(temporary, JSON.stringify(entries, null, 2));
+      write(temporary, JSON.stringify(stored, null, 2));
       rename(temporary, path);
     } catch (error) {
       try {

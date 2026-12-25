@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { PassThrough, Readable } from 'stream';
 import { createStaging } from './staging.js';
@@ -165,4 +165,54 @@ test('drafts are kept, and a rename carries drafts and uploads', async (t) => {
 
   staging.removeDraft('autumn');
   assert.deepEqual(open().drafts(), ['fall-2']);
+});
+
+// ── a project folder that moves ───────────────────────────────────────────────
+
+test('staged copies are still found after the project folder is renamed', async (t) => {
+  const parent = tempDir(t);
+  const stagingIn = (root) => createStaging({ dir: join(root, 'staged'), statePath: join(root, 'state.json') });
+  const before = join(parent, 'before');
+  const after = join(parent, 'after');
+  mkdirSync(before);
+  const { id } = await stagingIn(before).stage({ key: 'fall/a.jpg', stream: streamOf('a') });
+  renameSync(before, after);
+
+  const staging = stagingIn(after);
+  staging.sweep([]);
+
+  const [{ localPath }] = staging.uploads();
+  assert.equal(localPath, join(after, 'staged', id, 'a.jpg'));
+  assert.equal(readFileSync(localPath, 'utf8'), 'a');
+  assert.ok(!readFileSync(join(after, 'state.json'), 'utf8').includes(parent));
+});
+
+test('sweep keeps a copy named by any path, whatever folder that path is in', async (t) => {
+  const { staging, statePath, folders } = setUp(t);
+  const recorded = await staging.stage({ key: 'fall/a.jpg', stream: streamOf('a') });
+  const queued = await staging.stage({ key: 'fall/b.jpg', stream: streamOf('b') });
+  writeFileSync(statePath, JSON.stringify({
+    drafts: [], uploads: [{ ...recorded, localPath: `/old/project/${recorded.id}/a.jpg` }],
+  }));
+
+  staging.sweep([{ key: 'fall/b.jpg', localPath: `/old/project/.staged-originals/${queued.id}/b.jpg` }]);
+
+  assert.deepEqual(folders().sort(), [recorded.id, queued.id].sort());
+});
+
+test('a copy that sweep cannot delete is reported, and the rest still go', async (t) => {
+  const { staging, dir, folders } = setUp(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const uploads = [];
+  for (const name of ['a', 'b', 'c']) uploads.push(await staging.stage({ key: `fall/${name}.jpg`, stream: streamOf(name) }));
+  for (const { id } of uploads) staging.finish(id);
+  const stuck = join(dir, uploads[1].id);
+  chmodSync(stuck, 0o500);
+
+  staging.sweep([]);
+  chmodSync(stuck, 0o700);
+
+  assert.deepEqual(folders(), [uploads[1].id]);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.ok(warn.mock.calls[0].arguments[0].includes(stuck));
 });
