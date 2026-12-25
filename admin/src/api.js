@@ -17,12 +17,16 @@ const stopped = (cause) => new ApiError('The admin has stopped.', { code: 'stopp
 
 const part = encodeURIComponent;
 
+// Sent with every request, so that any script that can call the admin carries
+// the marker the deploy refuses to publish. The server ignores it.
+const MARKER = { 'X-App': 'photos-admin' };
+
 export const createApi = (fetchImpl = (...args) => fetch(...args)) => {
   const request = async (method, path, options = {}) => {
     let response;
     let answer;
     try {
-      response = await fetchImpl(path, { method, ...options });
+      response = await fetchImpl(path, { method, ...options, headers: { ...MARKER, ...options.headers } });
       answer = await response.json();
     } catch (error) {
       throw stopped(error);

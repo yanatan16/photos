@@ -70,6 +70,10 @@ test('the demo starts with no AWS settings', async (t) => {
   const page = await (await fetch(address)).text();
   assert.match(page, /<html[^>]* data-app="photos-admin"/);
   assert.match(page, /<title>Photos admin<\/title>/);
+  // The deploy looks for this in the public site's script, so it has to be in
+  // the admin's script too, and not only in its page.
+  const [, src] = page.match(/<script[^>]*\ssrc="([^"]+)"/);
+  assert.match(await (await fetch(new URL(src, address))).text(), /photos-admin/);
   const { albums } = await (await fetch(`${address}/api/state`)).json();
   assert.equal(albums.length, 3);
   // One change, so that the code that would clear the CDN and publish runs too.

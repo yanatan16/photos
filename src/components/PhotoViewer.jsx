@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import './PhotoViewer.css';
 import LicenseNotice from './LicenseNotice';
 import { wasShownToday, markShownToday } from '../utils/licenseNotice';
-import { useFavorites, useCovers, useDeletions } from '../context/DevToolsContext';
 
 const EXIF_FIELDS = [
   { key: 'camera', primary: true },
@@ -12,21 +11,6 @@ const EXIF_FIELDS = [
   { key: 'shutter' },
   { key: 'iso' },
 ];
-
-const HeartIcon = ({ filled }) => (
-  <svg
-    className="viewer-favorite-icon"
-    viewBox="0 0 24 24"
-    fill={filled ? 'currentColor' : 'none'}
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.6l-1-1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21l7.8-7.6 1-1a5.5 5.5 0 0 0 0-7.8z" />
-  </svg>
-);
 
 const ChevronIcon = ({ direction }) => (
   <svg
@@ -63,41 +47,6 @@ const CloseIcon = () => (
   </svg>
 );
 
-const CoverIcon = ({ active }) => (
-  <svg
-    className="viewer-action-icon"
-    viewBox="0 0 24 24"
-    fill={active ? 'currentColor' : 'none'}
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <rect x="3" y="3" width="18" height="18" rx="2" />
-    <circle cx="8.5" cy="8.5" r="1.5" />
-    <polyline points="21 15 16 10 5 21" />
-  </svg>
-);
-
-const TrashIcon = () => (
-  <svg
-    className="viewer-action-icon"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <polyline points="3 6 5 6 21 6" />
-    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-    <path d="M10 11v6M14 11v6" />
-    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
-  </svg>
-);
-
 const startDownload = ({ url, filename }) => {
   const a = document.createElement('a');
   a.href = url;
@@ -120,10 +69,6 @@ const ExifStrip = ({ photo }) => {
 };
 
 const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
-  const { enabled, isFavorite, toggle, pending } = useFavorites();
-  const { isCover, setCover, pending: coverPending } = useCovers();
-  const { deletePhoto, pending: deletePending } = useDeletions();
-
   const [noticeOpen, setNoticeOpen] = useState(false);
 
   const currentPhoto = photos[currentIndex];
@@ -162,16 +107,6 @@ const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
   });
 
   if (!currentPhoto) return null;
-
-  const favorited = isFavorite(currentPhoto.url);
-  const photoIsCover = isCover(currentPhoto.url);
-
-  const handleDelete = () => {
-    const ok = window.confirm(`Delete "${currentPhoto.filename}"? This permanently removes it from S3.`);
-    if (!ok) return;
-    if (isLast) onClose();
-    deletePhoto(currentPhoto.url);
-  };
 
   const handleDownloadClick = (e) => {
     if (wasShownToday(window.localStorage)) return;
@@ -227,34 +162,6 @@ const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
             >
               ↓
             </a>
-            {enabled && (
-              <>
-                <button
-                  className={`viewer-favorite${favorited ? ' is-favorite' : ''}`}
-                  onClick={() => toggle(currentPhoto.url)}
-                  disabled={pending}
-                  aria-label={favorited ? 'Remove from favorites' : 'Add to favorites'}
-                >
-                  <HeartIcon filled={favorited} />
-                </button>
-                <button
-                  className={`viewer-action${photoIsCover ? ' is-cover' : ''}`}
-                  onClick={() => setCover(currentPhoto.url)}
-                  disabled={coverPending || photoIsCover}
-                  aria-label={photoIsCover ? 'Current album cover' : 'Set as album cover'}
-                >
-                  <CoverIcon active={photoIsCover} />
-                </button>
-                <button
-                  className="viewer-action viewer-delete"
-                  onClick={handleDelete}
-                  disabled={deletePending}
-                  aria-label="Delete photo"
-                >
-                  <TrashIcon />
-                </button>
-              </>
-            )}
           </div>
           <ExifStrip photo={currentPhoto} />
         </div>
