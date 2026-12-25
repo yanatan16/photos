@@ -183,6 +183,7 @@ test('an incomplete album is not published and says why', async (t) => {
 
   assert.equal(outcome.published, false);
   assert.match(outcome.reason, /1 photo\(s\) in this album lack camera details/);
+  assert.equal(outcome.missing, 1);
   assert.equal(published, false);
   // The admin server calls this too, so it neither prints nor marks the process.
   assert.equal(error.mock.callCount(), 0);

@@ -1,5 +1,5 @@
 import { applyEdits } from './albums.js';
-import { hasFinishedWork, pollDelay } from './status.js';
+import { IDLE_POLL_MS, hasFinishedWork, pollDelay } from './status.js';
 import { sendBatch } from './uploadBatch.js';
 
 // Everything the page knows, and every action it can take, without React.
@@ -11,7 +11,8 @@ const EMPTY = {
   status: null,
   // Names of the actions under way, so that none is sent twice.
   busy: new Set(),
-  // Files being copied in: { album, done, total, keys }.
+  // Files being added: { album, phase, done, total, keys }, where the phase is
+  // 'reading' while a folder is read, then 'copying'.
   drop: null,
   // Names already in the album: { album, names, answer }.
   question: null,
@@ -133,6 +134,8 @@ export const createAdminStore = ({
         set({ problem: null });
         reload();
       }
+      // Not while polling quickly, as it reads the whole bucket.
+      if (snapshot.problem?.from === 'state' && pollDelay(status) === IDLE_POLL_MS) reload();
     } catch (error) {
       noteProblem('status', error);
     } finally {
@@ -216,19 +219,22 @@ export const createAdminStore = ({
 
   // For dialogs, which show the failure themselves. The albums are read again after
   // one too, because part of the work may have been done.
-  const wholeAlbum = (name, request) => once(name, async () => {
-    try {
-      const answer = await ask(request);
-      warn(answer);
-      await reload();
-      return answer;
-    } catch (error) {
-      reload();
-      throw error;
-    } finally {
-      refreshStatus();
-    }
-  });
+  const wholeAlbum = async (name, request) => {
+    if (snapshot.busy.has(name)) throw new Error('A change to this album is already under way. Try again when it is done.');
+    return once(name, async () => {
+      try {
+        const answer = await ask(request);
+        warn(answer);
+        await reload();
+        return answer;
+      } catch (error) {
+        reload();
+        throw error;
+      } finally {
+        refreshStatus();
+      }
+    });
+  };
 
   const askToReplace = (album) => (names) => new Promise((resolve) => {
     set({
@@ -243,31 +249,61 @@ export const createAdminStore = ({
     });
   });
 
-  const dropFiles = async ({ album, files, refused = [] }) => {
-    if (snapshot.drop) return;
+  const namesIn = (album) => {
+    const found = applyEdits(snapshot.albums, snapshot.edits)?.find(({ id }) => id === album);
+    return new Set(found?.photos.map(({ filename }) => filename));
+  };
+
+  const copyIn = async ({ album, files, refused = [] }) => {
     if (files.length + refused.length === 0) {
       notify({ title: 'Nothing was added', text: 'There were no files in what you dropped.' });
       return;
     }
-    const keys = new Set(files.map(({ name }) => `${album}/${name}`));
-    set({ drop: { album, keys, done: 0, total: files.length } });
+    set({ drop: { ...snapshot.drop, keys: new Set(files.map(({ name }) => `${album}/${name}`)) } });
 
     const result = await sendBatch({
       files,
       album,
+      existingNames: namesIn(album),
       api: { stagePhoto: (photo) => ask(() => api.stagePhoto(photo)), startUpload: (upload) => ask(() => api.startUpload(upload)) },
       confirmReplace: askToReplace(album),
-      onProgress: (progress) => set({ drop: { ...snapshot.drop, ...progress } }),
+      onProgress: (progress) => set({ drop: { ...snapshot.drop, phase: 'copying', ...progress } }),
     });
 
     const problems = [...refused, ...result.refused];
     if (problems.length > 0) notify({ title: 'Some files were not added', album, problems });
     if (result.startError) reportFailure('The upload did not start', result.startError);
-    // First, so that these photos are never taken for interrupted ones.
+    // While the drop is still known, so that its photos are never taken for
+    // interrupted ones.
     await refreshStatus();
-    set({ drop: null });
     // A new album may have been waiting for these.
     reload();
+  };
+
+  // `dropped` is { files, refused }, or a promise of it while a folder is read. One
+  // drop at a time: this one is claimed before that, so that no other gets in.
+  const dropFiles = async ({ album, dropped }) => {
+    const reading = Promise.resolve(dropped).catch(() => null);
+    if (snapshot.drop) {
+      notify({
+        title: 'Those files were not added',
+        text: 'The ones before them are still being copied in. Add these again when that is done.',
+      });
+      return;
+    }
+    set({ drop: { album, phase: 'reading', keys: new Set(), done: 0, total: 0 } });
+    try {
+      const read = await reading;
+      if (read) await copyIn({ album, ...read });
+      else {
+        notify({
+          title: 'The dropped files could not be read',
+          text: 'Check that the disk they are on is connected, then drop them again.',
+        });
+      }
+    } finally {
+      set({ drop: null });
+    }
   };
 
   const publish = () => reported('publish', 'The albums were not published', () => ask(api.publish));
@@ -286,6 +322,7 @@ export const createAdminStore = ({
 
     reload,
     refreshStatus,
+    reportFailure,
     dismiss: (id) => set({ notices: snapshot.notices.filter(notice => notice.id !== id) }),
     dismissJob: (id) => set({ dismissedJobs: new Set([...snapshot.dismissedJobs, id]) }),
 

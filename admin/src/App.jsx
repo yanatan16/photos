@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { formatBytes } from '../../scripts/format.js';
+import { count, formatBytes } from '../../scripts/format.js';
 import AlbumList from './AlbumList';
 import AlbumPage from './AlbumPage';
-import { HOME_HASH, albumHash, albumSlugFromHash, applyEdits, count, fullName, nameOfSlug } from './albums.js';
+import { HOME_HASH, albumHash, albumSlugFromHash, applyEdits, fullName, nameOfSlug } from './albums.js';
 import { Button } from './Controls';
 import { ConfirmDialog } from './Dialog';
 import Jobs from './Jobs';
+import { goFrom } from './navigation.js';
 import Notices from './Notices';
 import { albumBlock } from './status.js';
 import { admin, useAdmin } from './useAdmin';
@@ -67,7 +68,7 @@ const Page = ({ state, albums, slug }) => {
     const cannotLoad = state.problem || state.signIn || state.isStopped;
     return <p className="empty">{cannotLoad ? 'The albums could not be loaded.' : 'Loading albums…'}</p>;
   }
-  if (slug === null) return <AlbumList albums={albums} stagedBytes={state.status?.stagedBytes ?? 0} />;
+  if (slug === null) return <AlbumList albums={albums} stagedBytes={state.status?.stagedBytes ?? 0} versions={state.versions} />;
 
   const album = albums.find(({ id }) => id === slug);
   if (!album) {
@@ -113,7 +114,7 @@ const App = () => {
   const finishRename = async () => {
     const from = state.status.unfinishedRename.from;
     const answer = await admin.finishRename();
-    if (answer && from === slug) window.location.replace(albumHash(answer.slug));
+    if (answer) goFrom(from, albumHash(answer.slug), { isReplacing: true });
   };
 
   return (

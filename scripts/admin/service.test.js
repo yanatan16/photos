@@ -405,7 +405,7 @@ test('a batch with a failure does not publish, says why, and its failed photos c
   const first = await finished(await service.startUpload({ album: 'fall', ids: [good, bad] }));
 
   assert.deepEqual([first.state, first.done, first.code], ['failed', 1, undefined]);
-  assert.match(first.message, /Not published\. 1 photo\(s\) failed/);
+  assert.match(first.message, /Not published\. 1 photo failed\. Try it again, or discard it and publish\./);
   assert.deepEqual(first.items.map(({ id, state, error }) => [id, state, error]), [[good, 'done', null], [bad, 'failed', 'socket hang up']]);
   assert.equal(publishes.length, 0);
   assert.deepEqual((await service.status()).interrupted, [{ id: bad, key: 'fall/d.jpg' }]);
@@ -445,7 +445,7 @@ test('an album held back for an older photo says what to do', async (t) => {
   const job = await upload(['fall/c.jpg']);
 
   assert.equal(job.state, 'failed');
-  assert.match(job.message, /1 photo\(s\) in this album lack camera details[\s\S]*npm run process/);
+  assert.match(job.message, /Not published\. 1 photo in this album lacks camera details[\s\S]*npm run process/);
   assert.equal(publishes.length, 0);
 });
 
@@ -553,7 +553,7 @@ test('when the last of two batches fails, it says the album was not published an
 
   const last = await finished(first);
   assert.equal(last.state, 'failed');
-  assert.match(last.message, /^Not published\. 1 photo\(s\) failed/);
+  assert.match(last.message, /^Not published\. 1 photo failed/);
   assert.equal(publishes.length, 0);
   assert.deepEqual((await service.status()).interrupted, [{ id: c, key: 'fall/c.jpg' }]);
 });
@@ -570,7 +570,7 @@ test('a batch that fails before another ends leaves publishing to that one', asy
   const failed = await finished(await service.startUpload({ album: 'fall', ids: [d] }));
   assert.equal(failed.state, 'failed');
   // Whether the album is published is not yet known.
-  assert.match(failed.message, /^1 photo\(s\) failed/);
+  assert.match(failed.message, /^1 photo failed/);
   release();
 
   assert.equal((await finished(first)).state, 'done');
@@ -615,7 +615,7 @@ test('an edit made during a batch that fails is still published', async (t) => {
   const job = await finished(started);
   assert.equal(job.state, 'failed');
   // It would not be true that the album was not published.
-  assert.match(job.message, /^1 photo\(s\) failed/);
+  assert.match(job.message, /^1 photo failed/);
   await published();
   assert.equal(publishes.length, 1);
 });
@@ -740,7 +740,7 @@ test('an original that is gone is reported, and one that fails stays waiting', a
   const job = await finished(await service.startOriginals());
 
   assert.equal(job.state, 'failed');
-  assert.match(job.message, /1 original\(s\) failed[\s\S]*1 original\(s\) could not be found/);
+  assert.match(job.message, /1 original failed[\s\S]*1 original could not be found/);
   assert.match(job.items[0].error, /no longer at \/none\/b\.jpg/);
   assert.equal(job.items[1].error, 'socket hang up');
   assert.deepEqual(queue.load().map(({ key }) => key), ['fall/c.jpg']);

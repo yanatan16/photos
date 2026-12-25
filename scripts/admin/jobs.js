@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { albumSlugFromKey } from '../favorites.js';
+import { count } from '../format.js';
 import { listAlbumKeys } from '../s3list.js';
 import { logicalPhotoKeys } from '../keys.js';
 import { uploadOriginals } from '../uploadOriginals.js';
@@ -195,14 +196,16 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
       finish();
       const error = mainError(failures);
       return failed(error, lines(
-        `${failures.length} photo(s) failed. Try those again, or discard them and publish.`,
+        `${count(failures.length, 'photo')} failed. ${failures.length === 1
+          ? 'Try it again, or discard it and publish.'
+          : 'Try those again, or discard them and publish.'}`,
         isSignInError(error) && toAdminError(error).message,
       ));
     }
 
     if (isAlbumUploading(album)) return succeeded();
     const newestAtCheck = newest.get(album);
-    const { published, reason, checkError } = await checkAndPublish({
+    const { published, checkError, missing } = await checkAndPublish({
       client, bucketName, album, failureCount: 0, exifSaved, publish: async () => publishing.soon(),
     });
     // A batch that began during the check may have been seen half done. It makes a
@@ -215,6 +218,9 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
       );
     }
     finish();
+    // As the upload command says it, but in proper singular or plural.
+    const reason = `${count(missing, 'photo')} in this album ${missing === 1 ? 'lacks' : 'lack'} camera details, `
+      + 'so it would be published with upload-time dates.\nRun `npm run process`, which saves them and then publishes.';
     return failed(new Error(reason), reason);
   };
 
@@ -306,9 +312,11 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
     return {
       error: error ?? (dropped.length > 0 ? new Error('files are missing') : undefined),
       message: lines(
-        failures.length > 0 && `${failures.length} original(s) failed. They are still waiting, so upload them again.`,
+        failures.length > 0 && `${count(failures.length, 'original')} failed. ${failures.length === 1
+          ? 'It is still waiting, so upload it again.'
+          : 'They are still waiting, so upload them again.'}`,
         isSignInError(error) && toAdminError(error).message,
-        dropped.length > 0 && `${dropped.length} original(s) could not be found.`,
+        dropped.length > 0 && `${count(dropped.length, 'original')} could not be found.`,
         cdnError && cdnWarning(cdnError),
       ),
     };

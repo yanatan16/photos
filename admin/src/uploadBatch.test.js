@@ -48,10 +48,10 @@ test('sends two files at a time', async () => {
 });
 
 test('collects refused files and sends the rest', async () => {
-  const api = createApi({ failing: { 'b.cr2': refusal('"b.cr2" is not a supported photo.') } });
-  const { ids, refused } = await send(api, named('a.jpg', 'b.cr2', 'c.jpg'));
+  const api = createApi({ failing: { 'b.jpg': refusal('This disk is full.') } });
+  const { ids, refused } = await send(api, named('a.jpg', 'b.jpg', 'c.jpg'));
   assert.deepEqual(ids, ['id-a.jpg', 'id-c.jpg']);
-  assert.deepEqual(refused, [{ name: 'b.cr2', reason: '"b.cr2" is not a supported photo.' }]);
+  assert.deepEqual(refused, [{ name: 'b.jpg', reason: 'This disk is full.' }]);
 });
 
 test('asks once for all names already in the album', async () => {
@@ -95,8 +95,8 @@ test('starts one upload after every copy is made', async () => {
 });
 
 test('starts nothing when every file was refused', async () => {
-  const api = createApi({ failing: { 'a.cr2': refusal('No.') } });
-  assert.deepEqual((await send(api, named('a.cr2'))).ids, []);
+  const api = createApi({ failing: { 'a.jpg': refusal('No.') } });
+  assert.deepEqual((await send(api, named('a.jpg', 'b.cr2'))).ids, []);
   assert.deepEqual(starts(api), []);
 });
 
@@ -128,8 +128,46 @@ for (const code of ['sign-in', 'stopped']) {
 
 test('an upload that could not start is reported beside the refused files', async () => {
   const startError = new Error('The queue is damaged.');
-  const api = createApi({ startError, failing: { 'b.cr2': refusal('No.') } });
-  const result = await send(api, named('a.jpg', 'b.cr2'));
+  const api = createApi({ startError, failing: { 'b.jpg': refusal('No.') } });
+  const result = await send(api, named('a.jpg', 'b.jpg'));
   assert.equal(result.startError, startError);
   assert.equal(result.refused.length, 1);
+});
+
+test('a file of the wrong type is refused without being sent, and is no part of the progress', async () => {
+  const api = createApi();
+  const seen = [];
+  const { ids, refused } = await send(api, named('a.jpg', 'b.CR3', 'c.heic'), {
+    onProgress: ({ done, total }) => seen.push(`${done}/${total}`),
+  });
+  assert.deepEqual(staged(api).map(([, , name]) => name), ['a.jpg']);
+  assert.deepEqual(ids, ['id-a.jpg']);
+  assert.deepEqual(refused.map(({ name }) => name), ['b.CR3', 'c.heic']);
+  assert.deepEqual(seen, ['0/1', '1/1']);
+});
+
+test('asks about names known to be in the album before sending anything', async () => {
+  const api = createApi({ present: ['a.jpg'] });
+  const asked = [];
+  await send(api, named('a.jpg', 'b.jpg'), {
+    existingNames: new Set(['a.jpg']),
+    confirmReplace: async (names) => { asked.push([names, staged(api).length]); return true; },
+  });
+  assert.deepEqual(asked, [[['a.jpg'], 0]]);
+  assert.deepEqual(staged(api).map(([, , name, replace]) => [name, replace]), [['a.jpg', true], ['b.jpg', false]]);
+});
+
+test('known names that are declined are never sent, and names only the server knows are asked about once more', async () => {
+  const api = createApi({ present: ['a.jpg', 'b.jpg'] });
+  const asked = [];
+  const seen = [];
+  const { ids, refused } = await send(api, named('a.jpg', 'b.jpg', 'c.jpg'), {
+    existingNames: new Set(['a.jpg']),
+    confirmReplace: async (names) => { asked.push(names); return asked.length > 1; },
+    onProgress: ({ done, total }) => seen.push(`${done}/${total}`),
+  });
+  assert.deepEqual(asked, [['a.jpg'], ['b.jpg']]);
+  assert.ok(staged(api).every(([, , name]) => name !== 'a.jpg'));
+  assert.deepEqual([ids, refused], [['id-b.jpg', 'id-c.jpg'], []]);
+  assert.equal(seen.at(-1), '2/2');
 });

@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { albumSlugFromKey, filenameFromKey } from '../../scripts/favorites.js';
-import { formatBytes } from '../../scripts/format.js';
-import { count, nameOfSlug } from './albums.js';
+import { count, formatBytes } from '../../scripts/format.js';
+import { nameOfSlug } from './albums.js';
+import { Card, Cards } from './Cards';
 import { Button, Names, Problems, ServerText } from './Controls';
 import { ConfirmDialog } from './Dialog';
 import { interruptedByAlbum, jobTitle, unsentPhotos, visibleJobs } from './status.js';
@@ -13,12 +14,19 @@ const itemText = ({ state, note }) => (state === 'running' ? note ?? 'starting' 
 
 // ── copying in ────────────────────────────────────────────────────────────────
 
+const Reading = ({ album }) => (
+  <Card>
+    <h2>Reading what you added to {nameOfSlug(album)}</h2>
+    <p className="hint">Keep this tab open. The photos are copied in next, then uploaded.</p>
+  </Card>
+);
+
 const Copying = ({ drop: { album, done, total } }) => (
-  <section className="card">
+  <Card>
     <h2>Copying {count(total, 'photo')} in for {nameOfSlug(album)}</h2>
     <progress value={done} max={total || 1} aria-label="Photos copied in" />
     <p className="hint">{done} of {total} copied. Keep this tab open until they all are. Uploading starts after that.</p>
-  </section>
+  </Card>
 );
 
 // ── uploading ─────────────────────────────────────────────────────────────────
@@ -93,36 +101,36 @@ const Job = ({ job, state, onDiscard }) => {
   const title = <h2 aria-live="polite">{jobTitle(job, job.album && nameOfSlug(job.album))}</h2>;
   if (job.state === 'done' && !job.message) {
     return (
-      <section className="card is-line">
+      <Card className="is-line">
         {title}
         <Button onClick={() => admin.dismissJob(job.id)}>Dismiss</Button>
-      </section>
+      </Card>
     );
   }
 
   const failed = job.items.filter(item => item.state === 'failed')
     .map(({ key, error }) => ({ name: filenameFromKey(key), reason: error }));
   return (
-    <section className={`card ${job.state === 'failed' ? 'is-problem' : ''}`}>
+    <Card className={job.state === 'failed' ? 'is-problem' : ''}>
       {title}
       {job.state === 'running' && <Running job={job} />}
       {job.message && <ServerText>{job.message}</ServerText>}
       <Problems problems={failed} message={job.message ?? ''} />
       {job.total > 1 && <AllItems job={job} />}
       {job.state !== 'running' && <EndedActions job={job} state={state} onDiscard={onDiscard} />}
-    </section>
+    </Card>
   );
 };
 
 // ── interrupted ───────────────────────────────────────────────────────────────
 
 const Interrupted = ({ group: { album, entries }, state, onDiscard }) => (
-  <section className="card is-problem">
+  <Card className="is-problem">
     <h2>{count(entries.length, 'photo')} for {nameOfSlug(album)} {entries.length === 1 ? 'was' : 'were'} not uploaded</h2>
     <p className="hint">{entries.length === 1 ? 'It was' : 'They were'} copied in, but the upload was interrupted.</p>
     <Names names={namesOf(entries)} />
     <UnsentActions entries={entries} sendText="Resume" state={state} onDiscard={onDiscard} />
-  </section>
+  </Card>
 );
 
 const DiscardDialog = ({ discarding: { album, entries }, onClose }) => (
@@ -145,14 +153,15 @@ const Jobs = ({ state }) => {
   const [discarding, setDiscarding] = useState(null);
   const { status, drop } = state;
   return (
-    <div className="cards">
-      {drop && <Copying drop={drop} />}
+    <Cards>
+      {drop?.phase === 'reading' && <Reading album={drop.album} />}
+      {drop?.phase === 'copying' && drop.total > 0 && <Copying drop={drop} />}
       {interruptedByAlbum(status, drop).map(group => (
         <Interrupted key={group.album} group={group} state={state} onDiscard={setDiscarding} />
       ))}
       {visibleJobs(status, state).map(job => <Job key={job.id} job={job} state={state} onDiscard={setDiscarding} />)}
       {discarding && <DiscardDialog discarding={discarding} onClose={() => setDiscarding(null)} />}
-    </div>
+    </Cards>
   );
 };
 

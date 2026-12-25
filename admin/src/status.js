@@ -1,10 +1,11 @@
 import { albumSlugFromKey } from '../../scripts/favorites.js';
-import { count } from './albums.js';
+import { count } from '../../scripts/format.js';
+import { extensionOf, skippedText, typeRefusal } from '../../scripts/photoTypes.js';
 
 // What the page makes of the server's status.
 
 const BUSY_POLL_MS = 1000;
-const IDLE_POLL_MS = 10_000;
+export const IDLE_POLL_MS = 10_000;
 
 const isRunning = ({ state }) => state === 'running';
 
@@ -56,8 +57,9 @@ const usesAlbum = (job, slug) => job.album === slug || job.items.some(({ key }) 
 export const albumBlock = (slug, { status, drop }) => {
   const unfinished = status?.unfinishedRename;
   if (unfinished && [unfinished.from, unfinished.to].includes(slug)) return 'renaming';
-  if (drop?.album === slug) return 'copying';
+  // Before a copy, as it also keeps photos from being deleted.
   if (status?.jobs.some(job => isRunning(job) && usesAlbum(job, slug))) return 'uploading';
+  if (drop?.album === slug) return 'copying';
   return null;
 };
 
@@ -74,8 +76,24 @@ export const jobTitle = ({ kind, state, total, items }, albumName) => {
   return `The upload${target} is not finished`;
 };
 
+// Above this, refused files of one type are counted and not named.
+const MOST_NAMED = 5;
+
+const countManyOfOneType = (problems) => {
+  const isTypeRefused = ({ name, reason }) => reason === typeRefusal(name);
+  const byType = Map.groupBy(problems.filter(isTypeRefused), ({ name }) => extensionOf(name));
+  const many = [...byType.values()].filter(group => group.length > MOST_NAMED);
+  const counted = new Set(many.flat());
+  return {
+    counts: many.map(group => ({ reason: skippedText(group[0].name, group.length), names: [] })),
+    others: problems.filter(problem => !counted.has(problem)),
+  };
+};
+
 // `problems` are { name, reason }. A reason that names its file needs no list.
-export const groupByReason = (problems) =>
-  [...Map.groupBy(problems, ({ reason }) => reason)].map(([reason, group]) => ({
+export const groupByReason = (problems) => {
+  const { counts, others } = countManyOfOneType(problems);
+  return [...counts, ...[...Map.groupBy(others, ({ reason }) => reason)].map(([reason, group]) => ({
     reason, names: group.map(({ name }) => name).filter(name => !reason.includes(`"${name}"`)),
-  }));
+  }))];
+};

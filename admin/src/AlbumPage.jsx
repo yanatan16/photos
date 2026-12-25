@@ -1,9 +1,11 @@
 import { useCallback, useState } from 'react';
-import { HOME_HASH, albumStatus, count, fullName } from './albums.js';
+import { count } from '../../scripts/format.js';
+import { HOME_HASH, albumStatus, fullName } from './albums.js';
 import { Button } from './Controls';
 import { ConfirmDialog } from './Dialog';
 import DropArea from './DropArea';
 import { RenameDialog } from './NameDialog';
+import { goFrom } from './navigation.js';
 import PhotoTile from './PhotoTile';
 import { admin } from './useAdmin';
 
@@ -55,7 +57,7 @@ const DeleteAlbumDialog = ({ album, unsent, onClose }) => (
     onConfirm={async () => {
       await admin.deleteAlbum(album.id);
       onClose();
-      window.location.replace(HOME_HASH);
+      goFrom(album.id, HOME_HASH, { isReplacing: true });
     }}
   >
     <p>

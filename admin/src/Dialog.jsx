@@ -1,5 +1,6 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Button, Names, ServerText } from './Controls';
+import { admin } from './useAdmin';
 
 const canTakeFocus = (element) => element?.isConnected && element !== document.body && !element.disabled;
 
@@ -19,6 +20,8 @@ export const Dialog = ({ title, isBusy = false, onCancel, nextFocus, children })
       dialog.close();
       requestAnimationFrame(() => {
         if (document.querySelector('dialog[open]')) return;
+        // A card may have taken it already.
+        if (canTakeFocus(document.activeElement)) return;
         const target = [opener, nextFocus?.(), document.querySelector('h1')].find(canTakeFocus);
         target?.focus({ preventScroll: true });
       });
@@ -53,6 +56,11 @@ export const Dialog = ({ title, isBusy = false, onCancel, nextFocus, children })
 export const useRequest = (work) => {
   const [state, setState] = useState({ isBusy: false, error: null });
   const isRunning = useRef(false);
+  const isShown = useRef(true);
+  useEffect(() => {
+    isShown.current = true;
+    return () => { isShown.current = false; };
+  }, []);
 
   const run = async (...args) => {
     if (isRunning.current) return;
@@ -65,6 +73,8 @@ export const useRequest = (work) => {
       error = thrown;
     }
     isRunning.current = false;
+    // Back can leave the page, and the dialog with it, while this runs.
+    if (error && !isShown.current) admin.reportFailure('A change you left did not finish', error);
     setState({ isBusy: false, error });
   };
 

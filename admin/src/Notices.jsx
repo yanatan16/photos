@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { nameOfSlug } from './albums.js';
+import { Card, Cards } from './Cards';
 import { Button, Problems, ServerText } from './Controls';
 import { admin } from './useAdmin';
 
@@ -15,11 +16,11 @@ const Command = ({ command }) => {
 };
 
 const Banner = ({ title, children, action }) => (
-  <section className="card is-problem">
+  <Card className="is-problem">
     <h2>{title}</h2>
     {children}
     {action && <div className="card-actions">{action}</div>}
-  </section>
+  </Card>
 );
 
 const Stopped = () => (
@@ -97,10 +98,10 @@ const Notice = ({ notice: { id, title, text, album, problems } }) => (
 
 // Stays in view, as what went wrong may be far down a long album.
 const Notices = ({ state, onFinishRename }) => (
-  <div className="cards is-sticky" aria-live="polite">
+  <Cards className="is-sticky" aria-live="polite">
     <Banners state={state} onFinishRename={onFinishRename} />
     {state.notices.map(notice => <Notice key={notice.id} notice={notice} />)}
-  </div>
+  </Cards>
 );
 
 export default Notices;

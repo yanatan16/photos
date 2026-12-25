@@ -156,6 +156,10 @@ export const uploadPhotos = async ({
 
 // ── publish ───────────────────────────────────────────────────────────────────
 
+const withoutDetails = ({ presentKeys, exifCache }) =>
+  // An empty entry counts: it records a photo that has no EXIF to find.
+  [...logicalPhotoKeys([...presentKeys])].filter(key => exifCache[key] === undefined).length;
+
 // Publishing an incomplete album, or one with photos the EXIF cache does not
 // cover, puts a visibly wrong album on the site: without EXIF, the album list
 // dates a photo from S3's LastModified, which mis-sorts the album and can hand
@@ -175,9 +179,7 @@ export const publishSkipReason = ({ failureCount, exifSaved = true, presentKeys,
     reasons.push(`Could not check this album's camera details: ${checkError.message}`
       + '\nRe-run this command to check again.');
   } else {
-    // An empty entry counts: it records a photo that has no EXIF to find.
-    const missing = [...logicalPhotoKeys([...presentKeys])]
-      .filter(key => exifCache[key] === undefined).length;
+    const missing = withoutDetails({ presentKeys, exifCache });
 
     if (missing > 0) {
       reasons.push(`${missing} photo(s) in this album lack camera details, so it would publish with upload-time dates.`
@@ -193,7 +195,7 @@ export const publishSkipReason = ({ failureCount, exifSaved = true, presentKeys,
 
 // A `publish` that throws is left to throw, so that a caller can tell a failed
 // publish from an album held back. `checkError` is set only when the album could
-// not be checked.
+// not be checked, and `missing` counts the photos without camera details.
 export const checkAndPublish = async ({ client, bucketName, album, failureCount, exifSaved, publish }) => {
   let check;
   try {
@@ -207,7 +209,13 @@ export const checkAndPublish = async ({ client, bucketName, album, failureCount,
   }
 
   const reason = publishSkipReason({ failureCount, exifSaved, ...check });
-  if (reason) return { published: false, reason, ...(check.checkError && { checkError: check.checkError }) };
+  if (reason) {
+    return {
+      published: false,
+      reason,
+      ...(check.checkError ? { checkError: check.checkError } : { missing: withoutDetails(check) }),
+    };
+  }
 
   await publish();
   return { published: true, reason: null };

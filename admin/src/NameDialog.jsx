@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from 'react';
 import { albumHash, fullName } from './albums.js';
 import { Button } from './Controls';
 import { Dialog, RequestError, useRequest } from './Dialog';
+import { goFrom } from './navigation.js';
 import { admin } from './useAdmin';
 
 const PREVIEW_DELAY_MS = 120;
@@ -81,8 +82,6 @@ const NameDialog = ({ title, initialName = '', submitText, busyText, onSubmit, o
   );
 };
 
-const open = (slug) => { window.location.hash = albumHash(slug); };
-
 export const NewAlbumDialog = ({ onClose }) => (
   <NameDialog
     title="New album"
@@ -92,7 +91,7 @@ export const NewAlbumDialog = ({ onClose }) => (
     onSubmit={async (name) => {
       const { slug } = await admin.createAlbum(name);
       onClose();
-      open(slug);
+      goFrom(null, albumHash(slug));
     }}
   >
     <p className="hint">It appears on the site once photos are uploaded to it.</p>
@@ -109,8 +108,7 @@ export const RenameDialog = ({ album, onClose }) => (
     onSubmit={async (name) => {
       const { slug } = await admin.renameAlbum(album.id, name);
       onClose();
-      // In place of the old address, which Back would otherwise lead to.
-      window.location.replace(albumHash(slug));
+      goFrom(album.id, albumHash(slug), { isReplacing: true });
     }}
   >
     <p className="caution">Links to the old name will stop working.</p>

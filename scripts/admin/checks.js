@@ -1,14 +1,11 @@
-import { extname } from 'path';
 import { assertNewSlug, slugFromName } from '../albumNames.js';
 import { assertAlbumSlug, logicalPhotoKeys } from '../keys.js';
-import { SUPPORTED_EXTENSIONS } from '../upload.js';
+import { typeRefusal } from '../photoTypes.js';
 import { AdminError } from './errors.js';
 
 // Checks on what the page sends.
 
 export const refuse = (status, message, code) => { throw new AdminError(message, { status, code }); };
-
-const HEIC = new Set(['.heic', '.heif']);
 
 // The longest name a Mac's disk allows.
 const MAX_NAME_BYTES = 255;
@@ -20,11 +17,8 @@ export const assertFilename = (filename) => {
   }
   if (Buffer.byteLength(filename) > MAX_NAME_BYTES) refuse(400, `The file name "${filename}" is too long.`);
 
-  const extension = extname(filename).toLowerCase();
-  if (SUPPORTED_EXTENSIONS.has(extension)) return;
-  refuse(415, HEIC.has(extension)
-    ? `"${filename}" is a HEIC photo, which cannot be resized here. Export it as a JPEG first.`
-    : `"${filename}" is not a supported photo. Use a JPEG, PNG, GIF, WebP or AVIF file.`);
+  const refusal = typeRefusal(filename);
+  if (refusal) refuse(415, refusal);
 };
 
 // The bucket has folders that are not albums. `data` holds the live album list.

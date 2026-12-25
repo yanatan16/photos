@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { typeRefusal } from '../../scripts/photoTypes.js';
 import {
   albumBlock, groupByReason, hasFinishedWork, interruptedByAlbum, jobTitle, pollDelay, unsentPhotos, visibleJobs,
 } from './status.js';
@@ -70,6 +71,20 @@ test('says why an album cannot be changed', () => {
   assert.equal(albumBlock('lake', { status: renaming, drop: null }), 'renaming');
   assert.equal(albumBlock('city', { status: renaming, drop: null }), 'renaming');
   assert.equal(albumBlock('lake', { status: null, drop: null }), null);
+});
+
+test('a running upload blocks more than a copy does, so it comes first', () => {
+  assert.equal(albumBlock('lake', { status: status({ jobs: [job()] }), drop: { album: 'lake' } }), 'uploading');
+});
+
+test('many refused files of one type are counted, not named', () => {
+  const refused = (total, type) => Array.from({ length: total }, (_, i) => ({ name: `${i}.${type}`, reason: typeRefusal(`${i}.${type}`) }));
+  assert.deepEqual(groupByReason([...refused(212, 'CR3'), ...refused(1, 'xmp'), { name: 'a.jpg', reason: 'Full.' }]), [
+    { reason: '212 CR3 files were skipped. Use JPEG, PNG, GIF, WebP or AVIF files.', names: [] },
+    { reason: typeRefusal('0.xmp'), names: [] },
+    { reason: 'Full.', names: ['a.jpg'] },
+  ]);
+  assert.equal(groupByReason(refused(3, 'CR3')).length, 3);
 });
 
 test('files with one reason are listed under it once', () => {

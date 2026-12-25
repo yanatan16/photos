@@ -178,23 +178,21 @@ test("a drop hides its own photos until its upload is known, and reports what wa
   const seen = [];
   const { store, api, server, now } = await setUp();
   api.stagePhoto = async ({ file }) => {
-    if (file.name === 'b.cr2') throw new Error('Not supported.');
-    server.status = { ...idle(), interrupted: [{ id: '1', key: 'lake/a.jpg' }] };
-    seen.push(now().drop.keys.has('lake/a.jpg'));
+    if (file.name === 'b.jpg') throw new Error('The disk is full.');
+    server.status = { ...idle(), interrupted: [{ id: '1', key: 'lake/x.jpg' }] };
+    seen.push(now().drop.keys.has('lake/x.jpg'));
     return { id: '1' };
   };
   api.startUpload = async () => {
-    server.status = { ...idle(), jobs: [{ id: 'j', kind: 'photos', album: 'lake', state: 'running', items: [{ id: '1', key: 'lake/a.jpg' }] }] };
+    server.status = { ...idle(), jobs: [{ id: 'j', kind: 'photos', album: 'lake', state: 'running', items: [{ id: '1', key: 'lake/x.jpg' }] }] };
     return { jobId: 'j' };
   };
-  const done = store.dropFiles({ album: 'lake', files: [{ name: 'a.jpg' }, { name: 'b.cr2' }], refused: [{ name: 'raw', reason: 'A folder.' }] });
-  // A second drop has to wait for the first.
-  await store.dropFiles({ album: 'lake', files: [{ name: 'c.jpg' }] });
+  const done = store.dropFiles({ album: 'lake', dropped: { files: [{ name: 'x.jpg' }, { name: 'b.jpg' }], refused: [{ name: 'raw', reason: 'A folder.' }] } });
   await done;
   assert.deepEqual(seen, [true]);
   assert.equal(now().drop, null);
   assert.equal(now().status.jobs.length, 1);
-  assert.deepEqual(now().notices.at(-1).problems.map(({ name }) => name), ['raw', 'b.cr2']);
+  assert.deepEqual(now().notices.at(-1).problems.map(({ name }) => name), ['raw', 'b.jpg']);
 });
 
 test('the question about replacing waits for its answer', async () => {
@@ -205,13 +203,13 @@ test('the question about replacing waits for its answer', async () => {
     replaced.push(file.name);
     return { id: '1' };
   };
-  const done = store.dropFiles({ album: 'lake', files: [{ name: 'a.jpg' }] });
+  const done = store.dropFiles({ album: 'lake', dropped: { files: [{ name: 'c.jpg' }] } });
   await settle();
-  assert.deepEqual(now().question.names, ['a.jpg']);
+  assert.deepEqual(now().question.names, ['c.jpg']);
   now().question.answer(true);
   await done;
   assert.equal(now().question, null);
-  assert.deepEqual(replaced, ['a.jpg']);
+  assert.deepEqual(replaced, ['c.jpg']);
 });
 
 test('a photo that was uploaded again is no longer shown from the cache', async () => {
@@ -223,7 +221,78 @@ test('a photo that was uploaded again is no longer shown from the cache', async 
 
 test('an empty folder is said to be empty', async () => {
   const { store, count, now } = await setUp();
-  await store.dropFiles({ album: 'lake', files: [] });
+  await store.dropFiles({ album: 'lake', dropped: { files: [] } });
   assert.equal(now().notices[0].title, 'Nothing was added');
   assert.equal(count('startUpload'), 0);
+});
+
+test('a drop is claimed while its folder is read, and a second one is told to wait', async () => {
+  const { store, server, now } = await setUp();
+  const reading = deferred();
+  const first = store.dropFiles({ album: 'lake', dropped: reading.promise });
+  assert.equal(now().drop.phase, 'reading');
+
+  await store.dropFiles({ album: 'lake', dropped: { files: [{ name: 'late.jpg' }] } });
+  assert.equal(now().notices.at(-1).title, 'Those files were not added');
+  assert.equal(now().drop.phase, 'reading');
+
+  reading.resolve({ files: [{ name: 'c.jpg' }] });
+  await first;
+  assert.equal(now().drop, null);
+  assert.deepEqual(server.calls.filter(([name]) => name === 'stagePhoto').map(([, { file }]) => file.name), ['c.jpg']);
+});
+
+test('a drop that cannot be read says so, and lets the next one in', async () => {
+  const { store, count, now } = await setUp();
+  await store.dropFiles({ album: 'lake', dropped: Promise.reject(new Error('NotFoundError')) });
+  assert.equal(now().drop, null);
+  assert.equal(now().notices.at(-1).title, 'The dropped files could not be read');
+  assert.doesNotMatch(now().notices.at(-1).text, /NotFoundError/);
+  await store.dropFiles({ album: 'lake', dropped: { files: [{ name: 'c.jpg' }] } });
+  assert.equal(count('stagePhoto'), 1);
+});
+
+test('names shown in the album are asked about before anything is sent', async () => {
+  const { store, count, now } = await setUp();
+  const done = store.dropFiles({ album: 'lake', dropped: { files: [{ name: 'a.jpg' }] } });
+  await settle();
+  assert.deepEqual(now().question.names, ['a.jpg']);
+  assert.equal(count('stagePhoto'), 0);
+  now().question.answer(false);
+  await done;
+  assert.equal(count('stagePhoto'), 0);
+});
+
+test('a change to an album that is already being changed fails in words', async () => {
+  const deleting = deferred();
+  const { store } = await setUp({ deleteAlbum: () => deleting.promise, renameAlbum: assert.fail });
+  const first = store.deleteAlbum('lake');
+  await assert.rejects(store.renameAlbum('lake', 'x'), /already under way/);
+  await assert.rejects(store.deleteAlbum('lake'), /already under way/);
+  deleting.resolve({});
+  await first;
+});
+
+test('a failed album read is tried again on the slow poll only', async () => {
+  const { store, api, server, timer, now } = await setUp();
+  const { state } = api;
+  let tries = 0;
+  api.state = async () => { tries += 1; throw new Error('The list could not be read.'); };
+  await store.reload();
+  assert.equal(tries, 1);
+  await timer.run();
+  await settle();
+  assert.equal(tries, 2);
+
+  server.status = { ...idle(), publish: { state: 'running', message: null } };
+  await timer.run();
+  await timer.run();
+  await settle();
+  assert.equal(tries, 2);
+
+  server.status = idle();
+  api.state = state;
+  await timer.run();
+  await settle();
+  assert.equal(now().problem, null);
 });

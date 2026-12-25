@@ -1,8 +1,6 @@
 import { displayName } from '../../scripts/albumNames.js';
 import { albumSlugFromKey } from '../../scripts/favorites.js';
 
-export const count = (number, noun) => `${number} ${noun}${number === 1 ? '' : 's'}`;
-
 export const albumStatus = ({ draft, waiting, missingOriginals }) => {
   if (draft) return 'not uploaded yet';
   return [

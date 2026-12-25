@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatBytes, formatRate, formatDuration } from './format.js';
+import { count, formatBytes, formatRate, formatDuration } from './format.js';
 
 test('formatBytes renders bytes below 1 KB', () => {
   assert.equal(formatBytes(0), '0 B');
@@ -37,4 +37,8 @@ test('formatDuration renders a dash for non-finite durations', () => {
   assert.equal(formatDuration(Infinity), '—');
   assert.equal(formatDuration(NaN), '—');
   assert.equal(formatDuration(-1), '—');
+});
+
+test('count makes every noun but one plural', () => {
+  assert.deepEqual([0, 1, 2].map(number => count(number, 'photo')), ['0 photos', '1 photo', '2 photos']);
 });
