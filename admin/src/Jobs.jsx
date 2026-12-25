@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { albumSlugFromKey, filenameFromKey } from '../../scripts/favorites.js';
 import { count, formatBytes } from '../../scripts/format.js';
-import { nameOfSlug } from './albums.js';
+import { discardText, nameOfSlug } from './albums.js';
 import { Card, Cards } from './Cards';
 import { Button, Names, Problems, ServerText } from './Controls';
 import { ConfirmDialog } from './Dialog';
@@ -133,7 +133,7 @@ const Interrupted = ({ group: { album, entries }, state, onDiscard }) => (
   </Card>
 );
 
-const DiscardDialog = ({ discarding: { album, entries }, onClose }) => (
+const DiscardDialog = ({ discarding: { album, entries }, albums, onClose }) => (
   <ConfirmDialog
     title={`Discard ${count(entries.length, 'photo')}?`}
     names={namesOf(entries)}
@@ -145,7 +145,7 @@ const DiscardDialog = ({ discarding: { album, entries }, onClose }) => (
       admin.discardUploads({ album, ids: entries.map(({ id }) => id) });
     }}
   >
-    <p>The admin removes its {entries.length === 1 ? 'copy' : 'copies'} and does not upload {entries.length === 1 ? 'it' : 'them'} to {nameOfSlug(album)}. Your own files stay where they are.</p>
+    <p>{discardText(entries, albums?.find(({ id }) => id === album))} Your own files stay where they are.</p>
   </ConfirmDialog>
 );
 
@@ -160,7 +160,7 @@ const Jobs = ({ state }) => {
         <Interrupted key={group.album} group={group} state={state} onDiscard={setDiscarding} />
       ))}
       {visibleJobs(status, state).map(job => <Job key={job.id} job={job} state={state} onDiscard={setDiscarding} />)}
-      {discarding && <DiscardDialog discarding={discarding} onClose={() => setDiscarding(null)} />}
+      {discarding && <DiscardDialog discarding={discarding} albums={state.albums} onClose={() => setDiscarding(null)} />}
     </Cards>
   );
 };

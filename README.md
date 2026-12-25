@@ -49,13 +49,13 @@ changes nothing. To change what is on the site, use the admin.
 | `AWS_REGION` | `us-west-2` |
 | `AWS_ACCOUNT_ID` | The account that holds the site. Scripts and CDK refuse any other |
 | `PHOTOS_BUCKET` | The photos bucket (`PhotosBucketName` output) |
-| `PHOTOS_PUBLIC_URL` | Where photos are served from, used in the album list and by `npm run dev`. The `https://….cloudfront.net` address until cutover, then `https://photos.joneisen.me` |
+| `PHOTOS_PUBLIC_URL` | Where photos are served from, used in the album list and by `npm run dev`: `https://photos.joneisen.me` |
 | `DISTRIBUTION_ID` | The CloudFront distribution (`DistributionId` output) |
 | `CERTIFICATE_ARN` | CDK only: the certificate in `us-east-1` |
 | `ALERT_EMAIL` | CDK only: who gets the budget alert |
 
-The `R2_*` variables are only for copying the old Cloudflare R2 bucket, and go
-when it is deleted.
+The `R2_*` variables are for the old Cloudflare R2 bucket (see below), and go with
+it.
 
 ## The admin
 
@@ -83,13 +83,18 @@ has photos. Lens corrections are terminal only (`set-lens`).
   copies each one into `.staged-originals/` in this folder. A copy is removed once
   S3 confirms its original, or when its photo is deleted, replaced or discarded.
   The album list shows how much space the copies take.
-- **Closing and resuming.** Closing the tab leaves uploads running. Closing the
-  admin stops them; next time it offers to **Resume** or **Discard** what was not
-  uploaded. If it closed before a change was published, choose **Publish albums**.
+- **Closing and resuming.** Keep the tab open while photos are being copied in:
+  closing it stops the copying. Uploading, once started, carries on without the
+  tab. Closing the admin stops it; next time it offers to **Resume** or
+  **Discard** what was not uploaded. If it closed before a change was published,
+  choose **Publish albums**.
 - **Missing full-size files.** The album says which photos have none. Drop the
   full-size file under the same name, choose to replace, then upload originals.
 - **Renaming** breaks links to the old name.
-- **Deleted files** stay recoverable in S3 for 30 days, by hand only.
+- **Deleted files** that were in S3 stay recoverable for 30 days, by hand only.
+  A full-size file that has not been uploaded is different: deleting or
+  replacing its photo, deleting its album or discarding it removes the copy in
+  `.staged-originals/` for good.
 
 ### Practising
 
@@ -131,8 +136,10 @@ The site updates on the next page load. No deploy is involved.
 
 - **One at a time.** Only one admin can be open. `upload:originals` refuses to run
   while originals are already uploading (here or in the admin) or an album is
-  being renamed or deleted. While originals upload, renaming or deleting a whole
-  album (the admin, `s3 mv`, `s3 rm`) is refused too.
+  being renamed or deleted. While the admin uploads originals, it refuses to
+  rename or delete only the albums in that upload. `s3 mv` and `s3 rm` of any
+  whole album are refused then, and while `upload:originals` runs in a terminal,
+  so is every whole-album rename or delete, in the admin too.
 - **Unfinished rename.** Until it is finished, neither album name can be changed,
   and `process` will not run. Finish it where it was started: **Finish rename** in
   the admin, or the same `npm run s3 -- mv <old> <new>` again. A rename started in
@@ -151,9 +158,10 @@ All are gitignored.
 | `.admin-rename.json` | An unfinished rename |
 | `.admin.lock`, `.originals.lock`, `.album-action.lock`, `.publish.lock`, `.edit.lock`, `.pending-originals.lock` | Held while something is running |
 
-The first three rows are records: do not delete them to clear an error. A damaged
-one stops the tools with its path; repair it by hand. A lock left by a program
-that has died is normally taken over automatically. If a message says one is still
+The first three rows are records: do not delete them to clear an error, and never
+delete `.staged-originals/` by hand, as it can hold the only copy of an original.
+A damaged one stops the tools with its path; repair it by hand. A lock left by a
+program that has died is normally taken over automatically. If a message says one is still
 held and nothing is running (`ps -p <process ID>` shows nothing, or some
 unrelated program), delete the file it names, and its `.takeover` file if there is
 one.
@@ -215,9 +223,8 @@ node scripts/smoke-test.js https://<distribution domain>
 4. Set `AWS_ACCOUNT_ID`, `CERTIFICATE_ARN` and `ALERT_EMAIL` in `.env`
 5. `npx cdk deploy PhotosAccount PhotosSite --profile personal`. `PhotosAccount`
    holds the GitHub roles and a $10 monthly budget alert; CI never deploys it.
-6. Put the `PhotosSite` outputs into `.env`: `PHOTOS_BUCKET`, `DISTRIBUTION_ID`,
-   and `PHOTOS_PUBLIC_URL`, which for now is `https://` + the
-   `DistributionDomain` output, not the old R2 address
+6. Put the `PhotosSite` outputs into `.env`: `PHOTOS_BUCKET` and
+   `DISTRIBUTION_ID`. Set `PHOTOS_PUBLIC_URL` to `https://photos.joneisen.me`
 7. In GitHub (Settings → Secrets and variables → Actions), add:
 
    | Kind | Name | Value |
@@ -229,35 +236,18 @@ node scripts/smoke-test.js https://<distribution domain>
    | Variable | `SITE_URL` | `https://` + the `DistributionDomain` output |
 
    The first two are secrets because the repository's Actions logs are public.
-8. Copy the photos from R2 and publish, as below. The deploy's smoke test fails
-   until the site has an album.
-9. Cut over: point `photos.joneisen.me` at the distribution domain (DNS only, not
-   proxied), set `PHOTOS_PUBLIC_URL` to `https://photos.joneisen.me` in `.env`,
-   and run `npm run publish`. It prints the host the list now names.
+8. Point `photos.joneisen.me` at the `DistributionDomain` output (DNS only, not
+   proxied). Upload photos, or restore them to the bucket and run
+   `npm run publish`. The deploy's smoke test fails until the site has an album.
 
-### Copying the photos from R2
+### The old site
 
-Set `PHOTOS_PUBLIC_URL` to the `https://….cloudfront.net` address before the first
-copy. `migrate:copy` refuses to run without it, and after cutover.
-
-```bash
-npm run migrate:copy               # R2 → S3, then checks that they match
-npm run migrate:copy -- --prune    # only if it lists extras: offers to delete them from S3
-npm run publish                    # after every copy
-npm run migrate:compare            # the album list from each side
-```
-
-**From the first `migrate:copy` until `PHOTOS_PUBLIC_URL` is
-`https://photos.joneisen.me`, do not change photos from this code.** That means no
-upload, `favorite`, `set-cover`, `set-lens`, `process`, `s3 mv` or `s3 rm`, and
-no `npm run admin`. They write to S3 while the live site still
-reads R2: every copy overwrites the favorites, covers, lens and camera details in
-S3, and `--prune` offers to delete the photos that are not in R2.
-
-Until then, add photos only from a checkout of the old `main`. Before the final
-copy, run `npm run upload:originals` in that checkout so that waiting originals
-reach R2. The list of waiting originals (`.pending-originals.json`) belongs to the
-checkout that uploaded the photos.
+The move from Cloudflare R2 and GitHub Pages to AWS finished on 2026-12-24. The
+old bucket and Pages site are kept until about 2027-01-23 as a way back; they do
+not get changes made since. **Do not run `migrate:copy`:** S3 is now the newer
+side, and it refuses to run while `PHOTOS_PUBLIC_URL` is
+`https://photos.joneisen.me`. After that date, `scripts/migrate/`, the `migrate:*`
+scripts and the `R2_*` settings and secrets go.
 
 ## Project structure
 

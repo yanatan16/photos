@@ -1,7 +1,5 @@
 import { DeleteObjectCommand } from '@aws-sdk/client-s3';
-import { createS3Client, getBucketName } from './s3client.js';
 import { thumbnailKey, webKey } from './keys.js';
-import { clearCdn } from './cdn.js';
 import { albumSlugFromKey, filenameFromKey } from './favorites.js';
 import { createJsonStore } from './jsonStore.js';
 import { FAVORITES_KEY } from './favoritesStore.js';
@@ -10,7 +8,6 @@ import { LENS_OVERRIDES_KEY } from './lensOverridesStore.js';
 import { EXIF_CACHE_KEY } from './exifStore.js';
 import { setLensOverride } from './lensOverrides.js';
 import { assertNotRenaming } from './albumActions.js';
-import { createPendingQueue } from './pendingOriginals.js';
 
 // ── pure helpers ──────────────────────────────────────────────────────────────
 
@@ -29,14 +26,15 @@ export const clearCoverIfMatches = (covers, albumSlug, filename) =>
 
 // An error has `filesDeleted` set if only the cleanup is left to do.
 
-export const deletePhoto = async (key, {
-  client = createS3Client(),
-  bucketName = getBucketName(),
-  clear = clearCdn,
-  queue = createPendingQueue(),
-  lock,
-  recordPath,
-} = {}) => {
+// No live defaults for what decides which bucket and queue are changed: a caller
+// that left one out, as a careless test might, would delete a real photo.
+const REQUIRED = ['client', 'bucketName', 'clear', 'queue'];
+
+export const deletePhoto = async (key, options = {}) => {
+  const missing = REQUIRED.filter(name => options[name] === undefined);
+  if (missing.length > 0) throw new Error(`deletePhoto needs ${missing.join(', ')}.`);
+  const { client, bucketName, clear, queue, lock, recordPath } = options;
+
   assertNotRenaming(key, { recordPath });
 
   // Fails on a damaged queue before anything is deleted, since the photo could

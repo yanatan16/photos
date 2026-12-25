@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { invalidationPaths, clearCdn, invalidateCdn, warnCdnNotCleared } from './cdn.js';
+import { invalidationPaths, invalidateCdn, warnCdnNotCleared } from './cdn.js';
 
 const recordingClient = () => {
   const inputs = [];
@@ -43,9 +43,9 @@ test('invalidationPaths keeps keys with no folder exact', () => {
   assert.deepEqual(invalidationPaths(rootKeys), rootKeys.map(key => `/${key}`));
 });
 
-test('clearCdn invalidates the paths on the distribution', async () => {
+test('invalidateCdn invalidates the paths on the distribution', async () => {
   const client = recordingClient();
-  await clearCdn(['a/x 1.jpg'], { client, distributionId: 'DIST' });
+  await invalidateCdn(['a/x 1.jpg'], { client, distributionId: 'DIST' });
 
   const [{ DistributionId, InvalidationBatch }] = client.inputs;
   assert.equal(DistributionId, 'DIST');
@@ -53,33 +53,9 @@ test('clearCdn invalidates the paths on the distribution', async () => {
   assert.ok(InvalidationBatch.CallerReference);
 });
 
-test('clearCdn does nothing for no keys', async () => {
+test('invalidateCdn does nothing for no keys', async () => {
   const client = recordingClient();
-  await clearCdn([], { client, distributionId: 'DIST' });
-  assert.equal(client.inputs.length, 0);
-});
-
-// The change in S3 is already done, so the failure is reported, not thrown.
-const failureOf = async (t, options) => {
-  const warn = t.mock.method(console, 'warn', () => {});
-  const before = process.exitCode;
-  try {
-    await clearCdn(['a/x.jpg'], options);
-    assert.equal(process.exitCode, 1);
-    return warn.mock.calls.map(call => call.arguments.join(' ')).join('\n');
-  } finally {
-    process.exitCode = before;
-  }
-};
-
-test('clearCdn warns and sets the exit code when CloudFront fails', async (t) => {
-  const client = { send: async () => { throw new Error('Throttling'); } };
-  assert.match(await failureOf(t, { client, distributionId: 'DIST' }), /Throttling/);
-});
-
-test('clearCdn warns when DISTRIBUTION_ID is unset', async (t) => {
-  const client = recordingClient();
-  assert.match(await failureOf(t, { client, distributionId: '' }), /DISTRIBUTION_ID/);
+  await invalidateCdn([], { client, distributionId: 'DIST' });
   assert.equal(client.inputs.length, 0);
 });
 
@@ -108,8 +84,7 @@ test('invalidateCdn throws, and the warning can be printed later', async (t) => 
 });
 
 test('invalidateCdn throws when DISTRIBUTION_ID is unset', async () => {
-  await assert.rejects(
-    invalidateCdn(['a/x.jpg'], { client: recordingClient(), distributionId: '' }),
-    /DISTRIBUTION_ID/,
-  );
+  const client = recordingClient();
+  await assert.rejects(invalidateCdn(['a/x.jpg'], { client, distributionId: '' }), /DISTRIBUTION_ID/);
+  assert.equal(client.inputs.length, 0);
 });

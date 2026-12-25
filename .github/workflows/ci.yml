@@ -32,6 +32,11 @@ jobs:
       # first, so a failure here stops the deploy.
       - name: Check that no admin code is in the built site
         run: |
+          # grep fails on a missing folder too, which would pass the check below.
+          if [ ! -f dist/index.html ]; then
+            echo "There is no built site to check: dist/index.html is missing." >&2
+            exit 1
+          fi
           if grep -rq photos-admin dist; then
             echo "Admin code reached the public site: dist/ contains the photos-admin marker." >&2
             exit 1

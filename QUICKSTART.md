@@ -37,8 +37,10 @@ The album is live as soon as `upload` finishes. There is nothing to deploy.
 ## Change what is there
 
 In the admin: rename or delete albums and photos, choose covers and favorites.
-Renaming breaks links to the old name. Deleted files can be restored by hand for
-30 days. Or from the terminal:
+Renaming breaks links to the old name. Deleted files that were in S3 can be
+restored by hand for 30 days. A full-size file not uploaded yet cannot: deleting
+its photo or album, or discarding it, removes the admin's copy for good. Or from
+the terminal:
 
 ```bash
 npm run favorite -- <album> <file>
@@ -72,9 +74,9 @@ page.
 Choose **Finish rename** in the admin, or repeat the same `npm run s3 -- mv` if
 you started it in the terminal.
 
-### "The admin is already open", or a lock "is still held"
-Use the one that is open. If nothing is running, see "Files the tools keep" in
-`README.md`.
+### "The admin is already open", or "Another program (process …) still holds the lock"
+Use the one that is open, or wait for the other program. If none is running,
+delete the files the message names. See "Files the tools keep" in `README.md`.
 
 ### `upload` says "Not publishing"
 It prints why: usually re-run the same command, or `npm run process` for missing

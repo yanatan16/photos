@@ -88,7 +88,7 @@ const Page = ({ state, albums, slug }) => {
       busy={state.busy}
       versions={state.versions}
       isCopying={state.drop !== null}
-      unsent={state.status?.interrupted.filter(({ key }) => key.startsWith(`${album.id}/`)).length ?? 0}
+      interrupted={state.status?.interrupted ?? []}
     />
   );
 };

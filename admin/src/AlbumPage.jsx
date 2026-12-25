@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { count } from '../../scripts/format.js';
-import { HOME_HASH, albumStatus, fullName } from './albums.js';
+import { HOME_HASH, albumStatus, fullName, unsentCopyWarning } from './albums.js';
 import { Button } from './Controls';
 import { ConfirmDialog } from './Dialog';
 import DropArea from './DropArea';
@@ -22,7 +22,8 @@ const dropBlockedText = (block, isCopying) => {
   return isCopying ? 'You can add more photos once the last ones are copied in.' : null;
 };
 
-const DeletePhotoDialog = ({ photo, album, onClose }) => {
+const DeletePhotoDialog = ({ photo, album, interrupted, onClose }) => {
+  const warning = unsentCopyWarning(album.photos, interrupted, album.id, photo.key);
   const nextFocus = () => {
     const buttons = [...document.querySelectorAll('[data-delete]')];
     const index = album.photos.findIndex(({ key }) => key === photo.key);
@@ -42,37 +43,40 @@ const DeletePhotoDialog = ({ photo, album, onClose }) => {
       }}
     >
       <p>It is removed from {fullName(album)} and from the site. {KEPT_BY_S3}</p>
+      {warning && <p className="caution">{warning}</p>}
     </ConfirmDialog>
   );
 };
 
-const DeleteAlbumDialog = ({ album, unsent, onClose }) => (
-  <ConfirmDialog
-    title={`Delete ${fullName(album)}?`}
-    names={album.photos.map(({ filename }) => filename)}
-    confirmText="Delete album"
-    busyText="Deleting…"
-    kind="is-danger"
-    onCancel={onClose}
-    onConfirm={async () => {
-      await admin.deleteAlbum(album.id);
-      onClose();
-      goFrom(album.id, HOME_HASH, { isReplacing: true });
-    }}
-  >
-    <p>
-      {album.count > 0
-        ? `The album and ${album.count === 1 ? 'its photo are' : `all ${album.count} photos in it are`} removed from the site.`
-        : 'No photos have been uploaded to this album.'}
-      {unsent > 0 && ` ${count(unsent, 'photo')} copied in but not uploaded ${unsent === 1 ? 'is' : 'are'} discarded.`}
-      {` ${KEPT_BY_S3}`}
-    </p>
-  </ConfirmDialog>
-);
+const DeleteAlbumDialog = ({ album, interrupted, onClose }) => {
+  const warning = unsentCopyWarning(album.photos, interrupted, album.id);
+  return (
+    <ConfirmDialog
+      title={`Delete ${fullName(album)}?`}
+      names={album.photos.map(({ filename }) => filename)}
+      confirmText="Delete album"
+      busyText="Deleting…"
+      kind="is-danger"
+      onCancel={onClose}
+      onConfirm={async () => {
+        await admin.deleteAlbum(album.id);
+        onClose();
+        goFrom(album.id, HOME_HASH, { isReplacing: true });
+      }}
+    >
+      <p>
+        {album.count > 0
+          ? `The album and ${album.count === 1 ? 'its photo are' : `all ${album.count} photos in it are`} removed from the site. ${KEPT_BY_S3}`
+          : 'No photos have been uploaded to this album.'}
+      </p>
+      {warning && <p className="caution">{warning}</p>}
+    </ConfirmDialog>
+  );
+};
 
-// `block` is why the album cannot be renamed or deleted now, or null, and `unsent`
-// how many photos are copied in but not uploaded.
-const AlbumPage = ({ album, block, busy, versions, isCopying, unsent }) => {
+// `block` is why the album cannot be renamed or deleted now, or null, and
+// `interrupted` the uploads that did not finish, in any album.
+const AlbumPage = ({ album, block, busy, versions, isCopying, interrupted }) => {
   // 'rename', 'delete', or the photo to delete.
   const [asking, setAsking] = useState(null);
   const close = useCallback(() => setAsking(null), []);
@@ -116,8 +120,8 @@ const AlbumPage = ({ album, block, busy, versions, isCopying, unsent }) => {
         ))}
       </ul>
       {asking === 'rename' && <RenameDialog album={album} onClose={close} />}
-      {asking === 'delete' && <DeleteAlbumDialog album={album} unsent={unsent} onClose={close} />}
-      {asking?.key && <DeletePhotoDialog photo={asking} album={album} onClose={close} />}
+      {asking === 'delete' && <DeleteAlbumDialog album={album} interrupted={interrupted} onClose={close} />}
+      {asking?.key && <DeletePhotoDialog photo={asking} album={album} interrupted={interrupted} onClose={close} />}
     </>
   );
 };

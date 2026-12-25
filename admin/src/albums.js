@@ -1,5 +1,6 @@
 import { displayName } from '../../scripts/albumNames.js';
 import { albumSlugFromKey } from '../../scripts/favorites.js';
+import { count } from '../../scripts/format.js';
 
 export const albumStatus = ({ draft, waiting, missingOriginals }) => {
   if (draft) return 'not uploaded yet';
@@ -13,6 +14,38 @@ export const albumStatus = ({ draft, waiting, missingOriginals }) => {
 export const fullName = ({ name, year }) => [year, name].filter(Boolean).join(' ');
 
 export const nameOfSlug = (slug) => fullName(displayName(slug));
+
+// ── what a delete takes from this Mac ─────────────────────────────────────────
+
+// S3 keeps a deleted file for a while, but a full-size file not uploaded yet may
+// be nowhere but in the admin's copy. Null if none of `photos`, or of the
+// `interrupted` uploads to the album, is one; `onlyKey` asks about one photo. An
+// original queued in the terminal is the owner's own file, which the state does
+// not tell apart, hence "that the admin made".
+export const unsentCopyWarning = (photos, interrupted, slug, onlyKey = null) => {
+  const keys = new Set([
+    ...photos.filter(({ waiting }) => waiting).map(({ key }) => key),
+    ...interrupted.filter(({ key }) => albumSlugFromKey(key) === slug).map(({ key }) => key),
+  ]);
+  const number = onlyKey ? Number(keys.has(onlyKey)) : keys.size;
+  if (number === 0) return null;
+  return number === 1
+    ? '1 full-size file has not been uploaded yet. Any copy of it that the admin made is removed from this Mac for good.'
+    : `${number} full-size files have not been uploaded yet. Any copies of them that the admin made are removed from this Mac for good.`;
+};
+
+// For uploads that never finished. A full size already queued under the same name
+// is not discarded with them.
+export const discardText = (entries, album) => {
+  const slug = albumSlugFromKey(entries[0].key);
+  const queued = new Set(album?.photos.filter(({ waiting }) => waiting).map(({ key }) => key));
+  const kept = entries.filter(({ key }) => queued.has(key)).length;
+  const [copy, them] = entries.length === 1 ? ['copy', 'it'] : ['copies', 'them'];
+  const text = `The admin removes its ${copy} from this Mac for good and does not upload ${them} to ${nameOfSlug(slug)}.`;
+  return kept === 0
+    ? text
+    : `${text} The exception: ${count(kept, 'full-size file')} already waiting to upload ${kept === 1 ? 'stays' : 'stay'} waiting.`;
+};
 
 // ── edits not saved yet ───────────────────────────────────────────────────────
 

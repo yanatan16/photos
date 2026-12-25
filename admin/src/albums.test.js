@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { albumHash, albumSlugFromHash, albumStatus, applyEdits, fullName, imageUrl, nameOfSlug } from './albums.js';
+import { albumHash, albumSlugFromHash, albumStatus, applyEdits, discardText, fullName, imageUrl, nameOfSlug, unsentCopyWarning } from './albums.js';
 
 const photo = (key, extra = {}) => ({ key, thumbnail: `/t/${key}`, favorite: false, isCover: false, waiting: false, hasOriginal: true, ...extra });
 
@@ -67,4 +67,45 @@ test('a full name has the year in front, where it is read from', () => {
   assert.equal(fullName({ name: 'Lake Weekend', year: '2026' }), '2026 Lake Weekend');
   assert.equal(fullName({ name: 'Studio', year: null }), 'Studio');
   assert.equal(nameOfSlug('2026-lake-weekend'), '2026 Lake Weekend');
+});
+
+// ── what a delete takes from this Mac ─────────────────────────────────────────
+
+const entry = (key) => ({ id: key, key });
+const trip = (photos, extra = {}) => ({ id: 'trip', draft: photos.length === 0, photos, ...extra });
+const waiting = (name) => photo(`trip/${name}`, { waiting: true, hasOriginal: false });
+
+test('says nothing when no full-size file is waiting', () => {
+  const album = trip([photo('trip/a.jpg')]);
+  assert.equal(unsentCopyWarning(album.photos, [entry('other/a.jpg'), entry('trip-2/a.jpg')], 'trip'), null);
+});
+
+test('warns about one photo whose full size is waiting or was interrupted', () => {
+  const warning = '1 full-size file has not been uploaded yet. Any copy of it that the admin made is removed from this Mac for good.';
+  assert.equal(unsentCopyWarning([waiting('a.jpg')], [], 'trip', 'trip/a.jpg'), warning);
+  assert.equal(unsentCopyWarning([photo('trip/a.jpg')], [entry('trip/a.jpg'), entry('trip/b.jpg')], 'trip', 'trip/a.jpg'), warning);
+});
+
+test('counts each photo of an album once, waiting or interrupted', () => {
+  const photos = [waiting('a.jpg'), waiting('b.jpg'), photo('trip/c.jpg')];
+  assert.equal(
+    unsentCopyWarning(photos, [entry('trip/b.jpg'), entry('trip/new.jpg')], 'trip'),
+    '3 full-size files have not been uploaded yet. Any copies of them that the admin made are removed from this Mac for good.',
+  );
+});
+
+test('warns for a draft, of which nothing is in S3', () => {
+  assert.match(unsentCopyWarning([], [entry('trip/a.jpg'), entry('trip/b.jpg')], 'trip'), /^2 full-size files/);
+});
+
+test('discarding removes the copies for good, apart from what is already waiting', () => {
+  assert.equal(
+    discardText([entry('trip/a.jpg')], trip([])),
+    'The admin removes its copy from this Mac for good and does not upload it to Trip.',
+  );
+  assert.equal(
+    discardText([entry('trip/a.jpg'), entry('trip/b.jpg')], trip([waiting('b.jpg')])),
+    'The admin removes its copies from this Mac for good and does not upload them to Trip.'
+      + ' The exception: 1 full-size file already waiting to upload stays waiting.',
+  );
 });

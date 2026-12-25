@@ -23,11 +23,12 @@ npm run build            # Compile React app with Vite → dist/ (same as build:
 npm run preview          # Preview the production build locally
 ```
 
-`npm run migrate:copy` and `migrate:compare` copy the old Cloudflare R2 bucket to
-S3 and go away with R2. From the first copy until cutover, nothing here that
-writes to S3 (the admin included) may be run except `migrate:copy` and `publish`
-(README, "Copying the photos from R2"). `PHOTOS_PUBLIC_URL` is the CloudFront address until cutover, then
-`https://photos.joneisen.me`; every publish prints the host it used.
+The move from Cloudflare R2 and GitHub Pages finished on 2026-12-24, and
+`PHOTOS_PUBLIC_URL` is `https://photos.joneisen.me`; every publish prints the host
+it used. Do not use `migrate:copy`: S3 is now the newer side, and it refuses to run
+against that address. The old bucket and Pages site are kept until about
+2027-01-23 as a way back. Then `scripts/migrate/`, the `migrate:*` scripts and the
+`R2_*` settings and secrets go.
 
 Note it is `npm run publish`: bare `npm publish` is npm's registry command, not
 this script.
@@ -80,14 +81,18 @@ publishes at once; there is no test copy, and agents must not run it.
   `.originals.lock`, `.album-action.lock`, `.publish.lock`, `.edit.lock`,
   `.pending-originals.lock`. A dead holder's lock is normally taken over; otherwise
   delete the file the error names (and its `.takeover`) once nothing is running.
-  Never delete a record to clear an error.
+  Never delete a record to clear an error, and never delete `.staged-originals/`
+  by hand: it can hold the only copy of an original.
 - `upload:originals` refuses to run while originals are uploading anywhere or a
-  whole album is being renamed or deleted; those refuse while originals upload.
+  whole album is being renamed or deleted. While it runs, every whole-album
+  rename or delete is refused. While the admin uploads originals, `s3 mv`/`rm`
+  of an album are refused, but the admin refuses only the albums in its upload.
 - While a rename is unfinished, edits to both names (and `process`) are refused.
   Finish it in the admin if started there, else repeat the `s3 mv`.
 - `s3 mv` renames albums only to an unused name (no merging) and does not move
-  subfolders. Renaming breaks old links. Deleted files are recoverable for 30
-  days, by hand.
+  subfolders. Renaming breaks old links. Deleted files that were in S3 are
+  recoverable for 30 days, by hand; an original not uploaded yet is not, as
+  deleting or discarding removes the admin's copy.
 - To add a missing full-size file, drop it on the album and choose replace.
 
 ### Code rules

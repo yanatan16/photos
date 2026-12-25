@@ -101,6 +101,17 @@ test('a cleanup that fails says the files are gone, and deleting again finishes 
   assert.deepEqual(json('favorites.json'), ['a/y.jpg']);
 });
 
+test('deletePhoto has no live defaults: each thing it changes must be given', async () => {
+  const s3 = createFakeS3({ 'a/x.jpg': 'o' });
+  const given = { client: s3.client, bucketName: 'bucket', clear: async () => {}, queue: { load: () => [] } };
+
+  for (const name of Object.keys(given)) {
+    const { [name]: _left, ...rest } = given;
+    await assert.rejects(deletePhoto('a/x.jpg', rest), new RegExp(`needs ${name}`));
+  }
+  assert.equal(s3.objects.has('a/x.jpg'), true);
+});
+
 test('deletePhoto changes nothing in an album that is half renamed', async (t) => {
   const { s3, run, removed, recordPath } = setup(t);
   writeFileSync(recordPath, '{"from":"a","to":"b"}');
