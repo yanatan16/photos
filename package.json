@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --test \"scripts/**/*.test.js\" \"src/**/*.test.js\"",
+    "test": "node --test \"scripts/**/*.test.js\" \"src/**/*.test.js\" \"admin/src/**/*.test.js\"",
     "build:photos": "node scripts/publish.js --local",
     "copy-images": "node scripts/copy-images.js",
     "process": "node scripts/process.js",

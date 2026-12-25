@@ -1,0 +1,229 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createAdminStore } from './adminStore.js';
+import { applyEdits } from './albums.js';
+
+const photo = (name, extra = {}) => ({ key: `lake/${name}`, filename: name, thumbnail: name, favorite: false, isCover: false, hasOriginal: true, waiting: false, ...extra });
+const idle = () => ({ originals: { count: 0, bytes: 0 }, stagedBytes: 0, interrupted: [], jobs: [], publish: { state: 'idle', message: null }, unfinishedRename: null });
+const albumsWith = (extra) => [{ id: 'lake', name: 'Lake', year: null, count: 1, waiting: 0, missingOriginals: 0, photos: [photo('a.jpg', extra)] }];
+
+const signedOut = () => Object.assign(new Error('Sign in, then try again.'), { code: 'sign-in', command: 'aws login' });
+const stopped = () => Object.assign(new Error('The admin has stopped.'), { code: 'stopped' });
+
+const deferred = () => {
+  const own = {};
+  own.promise = new Promise((resolve, reject) => { Object.assign(own, { resolve, reject }); });
+  return own;
+};
+const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise(resolve => { setImmediate(resolve); }); };
+
+// A server whose answers the test sets, and a clock that the test moves.
+const setUp = async (overrides = {}) => {
+  const server = { status: idle(), albums: albumsWith(), calls: [] };
+  const answer = (name, value) => async (...args) => {
+    server.calls.push([name, ...args]);
+    return value();
+  };
+  const api = {
+    state: answer('state', () => ({ albums: server.albums, ...server.status })),
+    status: answer('status', () => server.status),
+    setFavorite: answer('setFavorite', () => ({})),
+    setCover: answer('setCover', () => ({})),
+    deletePhoto: answer('deletePhoto', () => ({})),
+    publish: answer('publish', () => ({})),
+    startUpload: answer('startUpload', () => ({ jobId: 'j' })),
+    discardUploads: answer('discardUploads', () => ({})),
+    stagePhoto: answer('stagePhoto', () => ({ id: '1' })),
+    ...overrides,
+  };
+  const timer = {};
+  const store = createAdminStore({
+    api,
+    setTimer: (run, ms) => { Object.assign(timer, { run, ms }); return 1; },
+    clearTimer: () => {},
+  });
+  store.start();
+  await settle();
+  const count = (name) => server.calls.filter(([called]) => called === name).length;
+  const shown = () => applyEdits(store.getSnapshot().albums, store.getSnapshot().edits)[0]?.photos[0];
+  return { store, api, server, timer, count, shown, now: () => store.getSnapshot() };
+};
+
+test('polls slowly while idle and quickly while something runs', async () => {
+  const { server, timer } = await setUp();
+  assert.equal(timer.ms, 10_000);
+  server.status = { ...idle(), publish: { state: 'running', message: null } };
+  await timer.run();
+  assert.equal(timer.ms, 1000);
+});
+
+test('loads the albums again when a publish ends, and not on other polls', async () => {
+  const { server, timer, count } = await setUp();
+  await timer.run();
+  server.status = { ...idle(), publish: { state: 'running', message: null } };
+  await timer.run();
+  await settle();
+  const before = count('state');
+  server.status = idle();
+  await timer.run();
+  await settle();
+  assert.equal(count('state'), before + 1);
+});
+
+test('a poll that brings nothing new changes nothing', async () => {
+  const { store, server, timer } = await setUp();
+  let changes = 0;
+  store.subscribe(() => { changes += 1; });
+  server.status = idle();
+  await timer.run();
+  assert.equal(changes, 0);
+});
+
+test('a favorite shows at once and is sent once', async () => {
+  const saving = deferred();
+  let sent = 0;
+  const { store, shown } = await setUp({ setFavorite: () => { sent += 1; return saving.promise; } });
+  store.setFavorite(photo('a.jpg'), true);
+  store.setFavorite(photo('a.jpg'), true);
+  assert.equal(shown().favorite, true);
+  saving.resolve({});
+  await settle();
+  assert.equal(sent, 1);
+  assert.equal(shown().favorite, true);
+  assert.equal(store.getSnapshot().busy.size, 0);
+});
+
+test('an edit that fails goes back, with the reason', async () => {
+  const { store, shown, now } = await setUp({ setFavorite: async () => { throw new Error('S3 said no.'); } });
+  await store.setFavorite(photo('a.jpg'), true);
+  await settle();
+  assert.equal(shown().favorite, false);
+  assert.equal(now().notices[0].text, 'S3 said no.');
+});
+
+test('albums asked for before an edit was saved do not undo it', async () => {
+  const { store, api, server, shown } = await setUp();
+  const old = deferred();
+  const original = api.state;
+  api.state = () => old.promise;
+  store.reload();
+  await store.setFavorite(photo('a.jpg'), true);
+  server.albums = albumsWith({ favorite: true });
+  api.state = original;
+  old.resolve({ albums: albumsWith(), ...idle() });
+  await settle();
+  assert.equal(shown().favorite, true);
+});
+
+test('a warning is kept until it is dismissed', async () => {
+  const { store, now } = await setUp({ deletePhoto: async () => ({ warning: 'Old copies may be shown.' }) });
+  await store.deletePhoto(photo('a.jpg'));
+  assert.equal(now().notices[0].text, 'Old copies may be shown.');
+  store.dismiss(now().notices[0].id);
+  assert.deepEqual(now().notices, []);
+});
+
+test('shows that the admin has stopped, keeps the albums, and recovers', async () => {
+  const { store, api, timer, count, now } = await setUp();
+  const { status } = api;
+  api.status = async () => { throw stopped(); };
+  await timer.run();
+  assert.equal(now().isStopped, true);
+  assert.equal(now().albums.length, 1);
+  assert.deepEqual(now().notices, []);
+
+  const before = count('state');
+  api.status = status;
+  await timer.run();
+  await settle();
+  assert.equal(now().isStopped, false);
+  assert.equal(count('state'), before + 1);
+  assert.equal(store.getSnapshot().problem, null);
+});
+
+test('an expired sign-in is one banner, and trying again publishes what was held up', async () => {
+  const { store, api, server, count, now } = await setUp();
+  const { state } = api;
+  api.state = async () => { throw signedOut(); };
+  api.setFavorite = async () => { throw signedOut(); };
+  await store.setFavorite(photo('a.jpg'), true);
+  await settle();
+  assert.equal(now().signIn.command, 'aws login');
+  assert.deepEqual(now().notices, []);
+
+  await store.trySignIn();
+  assert.ok(now().signIn);
+  assert.equal(count('publish'), 0);
+
+  api.state = state;
+  server.status = { ...idle(), publish: { state: 'failed', message: 'x', code: 'sign-in' } };
+  await store.trySignIn();
+  assert.equal(now().signIn, null);
+  assert.equal(count('publish'), 1);
+});
+
+test('a problem with the albums is shown until it is put right', async () => {
+  const { store, api, now } = await setUp();
+  const { state } = api;
+  api.state = async () => { throw new Error('The queue is damaged.'); };
+  await store.reload();
+  assert.equal(now().problem.text, 'The queue is damaged.');
+  assert.equal(now().albums.length, 1);
+  api.state = state;
+  await store.reload();
+  assert.equal(now().problem, null);
+});
+
+test("a drop hides its own photos until its upload is known, and reports what was refused", async () => {
+  const seen = [];
+  const { store, api, server, now } = await setUp();
+  api.stagePhoto = async ({ file }) => {
+    if (file.name === 'b.cr2') throw new Error('Not supported.');
+    server.status = { ...idle(), interrupted: [{ id: '1', key: 'lake/a.jpg' }] };
+    seen.push(now().drop.keys.has('lake/a.jpg'));
+    return { id: '1' };
+  };
+  api.startUpload = async () => {
+    server.status = { ...idle(), jobs: [{ id: 'j', kind: 'photos', album: 'lake', state: 'running', items: [{ id: '1', key: 'lake/a.jpg' }] }] };
+    return { jobId: 'j' };
+  };
+  const done = store.dropFiles({ album: 'lake', files: [{ name: 'a.jpg' }, { name: 'b.cr2' }], refused: [{ name: 'raw', reason: 'A folder.' }] });
+  // A second drop has to wait for the first.
+  await store.dropFiles({ album: 'lake', files: [{ name: 'c.jpg' }] });
+  await done;
+  assert.deepEqual(seen, [true]);
+  assert.equal(now().drop, null);
+  assert.equal(now().status.jobs.length, 1);
+  assert.deepEqual(now().notices.at(-1).problems.map(({ name }) => name), ['raw', 'b.cr2']);
+});
+
+test('the question about replacing waits for its answer', async () => {
+  const { store, api, now } = await setUp();
+  const replaced = [];
+  api.stagePhoto = async ({ file, replace }) => {
+    if (!replace) throw Object.assign(new Error('It exists.'), { code: 'exists' });
+    replaced.push(file.name);
+    return { id: '1' };
+  };
+  const done = store.dropFiles({ album: 'lake', files: [{ name: 'a.jpg' }] });
+  await settle();
+  assert.deepEqual(now().question.names, ['a.jpg']);
+  now().question.answer(true);
+  await done;
+  assert.equal(now().question, null);
+  assert.deepEqual(replaced, ['a.jpg']);
+});
+
+test('a photo that was uploaded again is no longer shown from the cache', async () => {
+  const { server, timer, now } = await setUp();
+  server.status = { ...idle(), jobs: [{ id: 'j7', kind: 'photos', album: 'lake', state: 'done', items: [{ key: 'lake/a.jpg', state: 'done' }] }] };
+  await timer.run();
+  assert.equal(now().versions['lake/a.jpg'], 'j7');
+});
+
+test('an empty folder is said to be empty', async () => {
+  const { store, count, now } = await setUp();
+  await store.dropFiles({ album: 'lake', files: [] });
+  assert.equal(now().notices[0].title, 'Nothing was added');
+  assert.equal(count('startUpload'), 0);
+});
