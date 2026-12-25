@@ -301,3 +301,18 @@ test('a bucket name given as a function is asked for only when there is somethin
   await assert.rejects(uploadOriginals({ ...options, bucketName }), /Missing PHOTOS_BUCKET/);
   assert.equal(s3.objects.size, 0);
 });
+
+test('the retry options reach the upload', async (t) => {
+  const { queue, file, options } = await setUp(t);
+  await queued(queue, 'italy/a.jpg', file('a.jpg'));
+  const retry = { shouldRetry: () => false };
+  let given;
+
+  await uploadOriginals({
+    ...options,
+    retry,
+    send: async (client, bucketName, upload, hooks) => { given = hooks.retry; },
+  });
+
+  assert.equal(given, retry);
+});

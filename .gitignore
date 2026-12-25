@@ -39,6 +39,10 @@ public/albums.json
 # Held while a whole album is being renamed or deleted
 .album-action.lock*
 
+# Originals dropped on the admin, and its record of them
+.staged-originals/
+.admin-state.json*
+
 # CDK output
 infra/cdk.out
 
@@ -47,3 +51,6 @@ infra/cdk.out
 .publish.lock*
 .edit.lock*
 .pending-originals.lock*
+
+# Held while originals are being uploaded
+.originals.lock*

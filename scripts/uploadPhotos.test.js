@@ -309,3 +309,34 @@ test('a CDN that cannot be cleared is returned, and EXIF is still saved', async 
   assert.deepEqual(await exif.load(), { 'italy/a.jpg': {} });
   assert.equal(process.exitCode, before);
 });
+
+test('the retry options reach the uploads and the EXIF save', async (t) => {
+  const { options } = await setUp(t, ['a.jpg']);
+  const retry = { baseDelayMs: 1, shouldRetry: () => false };
+  let saves = 0;
+  let given;
+
+  const { exifSaved } = await uploadPhotos({
+    ...options,
+    retry,
+    send: async (client, bucketName, upload, hooks) => { given = hooks.retry; },
+    updateExif: async () => { saves += 1; throw new Error('expired'); },
+  });
+
+  assert.equal(given, retry);
+  assert.equal(exifSaved, false);
+  assert.equal(saves, 1);
+});
+
+test('an album that could not be checked says what stopped it', async () => {
+  const s3 = createFakeS3();
+  const error = new Error('expired');
+  s3.failOn('GetObjectCommand', 'exif-cache.json', error);
+
+  const outcome = await checkAndPublish({
+    client: s3.client, bucketName: 'bucket', album: 'italy', failureCount: 0, publish: assert.fail,
+  });
+
+  assert.equal(outcome.published, false);
+  assert.equal(outcome.checkError, error);
+});

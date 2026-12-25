@@ -4,7 +4,7 @@ import { parseConcurrencyFlag } from './concurrency.js';
 import { createHookedDisplay } from './progress.js';
 import { warnCdnNotCleared } from './cdn.js';
 import { createPendingQueue } from './pendingOriginals.js';
-import { uploadOriginals } from './uploadOriginals.js';
+import { lockOriginals, uploadOriginals } from './uploadOriginals.js';
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -38,16 +38,7 @@ export const reportPending = ({ failures, queue }) => {
 
 // ── main ──────────────────────────────────────────────────────────────────────
 
-const run = async () => {
-  const { concurrency } = parseConcurrencyFlag(process.argv.slice(2));
-  const queue = createPendingQueue();
-  const pending = queue.load();
-
-  if (pending.length === 0) {
-    console.log('No originals pending.');
-    return;
-  }
-
+const drain = async (queue, concurrency) => {
   let display;
   const hooks = {
     onPlan: ({ dropped }) => {
@@ -71,7 +62,6 @@ const run = async () => {
       // Not looked up unless needed: dropping missing files needs no bucket.
       bucketName: getBucketName,
       queue,
-      entries: pending,
       concurrency: concurrency ?? DEFAULT_CONCURRENCY,
       hooks,
     }));
@@ -88,6 +78,25 @@ const run = async () => {
   const failures = results.filter(result => result.error);
   console.log(`\n${results.length - failures.length}/${results.length} original(s) uploaded.`);
   reportPending({ failures, queue });
+};
+
+const run = async () => {
+  const { concurrency } = parseConcurrencyFlag(process.argv.slice(2));
+  const queue = createPendingQueue();
+
+  if (queue.load().length === 0) {
+    console.log('No originals pending.');
+    return;
+  }
+
+  const release = await lockOriginals().catch((error) => {
+    throw new Error(`Originals are already being uploaded. Try again when that is done.\n${error.message}`, { cause: error });
+  });
+  try {
+    await drain(queue, concurrency);
+  } finally {
+    release();
+  }
 };
 
 // ── entry point ───────────────────────────────────────────────────────────────

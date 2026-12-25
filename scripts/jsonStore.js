@@ -6,7 +6,9 @@ import { createExclusive, createFileLock } from './fileLock.js';
 // One lock for every store: edits are short, and one is simple to reason about.
 const EDIT_LOCK_PATH = fileURLToPath(new URL('../.edit.lock', import.meta.url));
 
-const editExclusive = createExclusive(createFileLock({ path: EDIT_LOCK_PATH, pollMs: 50 }));
+export const lockEdits = createFileLock({ path: EDIT_LOCK_PATH, pollMs: 50 });
+
+const editExclusive = createExclusive(lockEdits);
 
 // A missing bucket is also a 404, but it means misconfiguration, not an object
 // that has yet to be written.

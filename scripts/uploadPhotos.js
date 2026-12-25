@@ -27,7 +27,7 @@ const createByteTracker = (report) => {
   };
 };
 
-const uploadPhoto = async (client, bucketName, item, hooks, send) => {
+const uploadPhoto = async (client, bucketName, item, { hooks, send, retry }) => {
   const original = await readFile(item.filePath);
 
   hooks.onNote?.(item, 'resizing');
@@ -49,6 +49,7 @@ const uploadPhoto = async (client, bucketName, item, hooks, send) => {
     contentType: 'image/jpeg',
     createBody: () => body,
   }, {
+    retry,
     onProgress: track(which),
     onRetry: ({ attempt, attempts }) => {
       track(which)(0);
@@ -82,11 +83,11 @@ export const exifFromResults = (results) =>
 
 // One read-merge-write for the whole run rather than a save per photo: the
 // cache is a single JSON object, rewritten whole each time.
-const cacheExif = async (exifByKey, updateExif) => {
+const cacheExif = async (exifByKey, updateExif, retry) => {
   if (Object.keys(exifByKey).length === 0) return { exifSaved: true };
 
   try {
-    await withRetry(() => updateExif(cache => ({ ...cache, ...exifByKey })));
+    await withRetry(() => updateExif(cache => ({ ...cache, ...exifByKey })), retry);
     return { exifSaved: true };
   } catch (exifError) {
     // The photos are already in S3, so this is not worth failing the upload
@@ -99,7 +100,8 @@ const cacheExif = async (exifByKey, updateExif) => {
 
 // `replacedKeys` holds the keys of photos being uploaded over, whose old small
 // copies may still be in the CDN. `exifError` is set only when `exifSaved` is
-// false, and `cdnError` only when the CDN could not be cleared.
+// false, and `cdnError` only when the CDN could not be cleared. `retry` takes
+// withRetry's options.
 export const uploadPhotos = async ({
   client,
   bucketName,
@@ -111,13 +113,14 @@ export const uploadPhotos = async ({
   send = uploadToS3,
   clear = invalidateCdn,
   updateExif = updateExifCache,
+  retry,
 }) => {
   const outcomes = await mapWithConcurrency(items, concurrency, async (item) => {
     hooks.onStart?.(item);
 
     let exif;
     try {
-      exif = await uploadPhoto(client, bucketName, item, hooks, send);
+      exif = await uploadPhoto(client, bucketName, item, { hooks, send, retry });
       // Queued only after both derivatives land. A photo whose images failed
       // is one to re-run whole, not one to leave queued with nothing in S3.
       await queue.add({ localPath: resolve(item.filePath), key: item.key });
@@ -142,7 +145,7 @@ export const uploadPhotos = async ({
     cdnError = error;
   }
 
-  const saved = await cacheExif(exifFromResults(outcomes), updateExif);
+  const saved = await cacheExif(exifFromResults(outcomes), updateExif, retry);
 
   return {
     results: outcomes.map(({ item, error }) => (error ? { item, error } : { item })),
@@ -189,7 +192,8 @@ export const publishSkipReason = ({ failureCount, exifSaved = true, presentKeys,
 };
 
 // A `publish` that throws is left to throw, so that a caller can tell a failed
-// publish from an album held back.
+// publish from an album held back. `checkError` is set only when the album could
+// not be checked.
 export const checkAndPublish = async ({ client, bucketName, album, failureCount, exifSaved, publish }) => {
   let check;
   try {
@@ -203,7 +207,7 @@ export const checkAndPublish = async ({ client, bucketName, album, failureCount,
   }
 
   const reason = publishSkipReason({ failureCount, exifSaved, ...check });
-  if (reason) return { published: false, reason };
+  if (reason) return { published: false, reason, ...(check.checkError && { checkError: check.checkError }) };
 
   await publish();
   return { published: true, reason: null };

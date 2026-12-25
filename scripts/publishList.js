@@ -20,7 +20,7 @@ const LOCK_PATH = fileURLToPath(new URL('../.publish.lock', import.meta.url));
 
 // Every store is strict: publishing without favorites or covers because a read
 // failed would replace a good live list with a wrong one.
-export const loadAlbumList = async ({ client, bucketName, publicUrl }) => {
+export const loadAlbumData = async ({ client, bucketName }) => {
   const load = (key, fallback) => createJsonStore(key, fallback, { client, bucketName }).load();
 
   const [objects, exifCache, albumCovers, favoriteKeys, lensOverrides] = await Promise.all([
@@ -31,7 +31,12 @@ export const loadAlbumList = async ({ client, bucketName, publicUrl }) => {
     load(LENS_OVERRIDES_KEY, {}),
   ]);
 
-  return buildAlbumList(objects, publicUrl, { exifCache, albumCovers, favoriteKeys, lensOverrides });
+  return { objects, exifCache, albumCovers, favoriteKeys, lensOverrides };
+};
+
+export const loadAlbumList = async ({ client, bucketName, publicUrl }) => {
+  const { objects, ...details } = await loadAlbumData({ client, bucketName });
+  return buildAlbumList(objects, publicUrl, details);
 };
 
 // An empty list is far more likely the wrong bucket than a site with no photos.

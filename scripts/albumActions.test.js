@@ -550,3 +550,20 @@ test('hasAlbumReferences finds what an unfinished delete left', async (t) => {
   await remove();
   assert.equal(await hasAlbumReferences({ ...shared, slug: 'fall' }), false);
 });
+
+// ── a caller with references of its own ───────────────────────────────────────
+
+test('a rename is not finished until whenMoved has succeeded', async (t) => {
+  const context = setup(t);
+
+  await assert.rejects(
+    context.rename({ whenMoved: () => { throw new Error('the disk is full'); } }),
+    /stopped partway: the disk is full/,
+  );
+  assert.equal(existsSync(context.recordPath), true);
+
+  let calls = 0;
+  await context.rename({ whenMoved: () => { calls += 1; } });
+  assert.equal(calls, 1);
+  assertRenamed(context);
+});

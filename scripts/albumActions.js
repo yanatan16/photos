@@ -22,7 +22,7 @@ const CONCURRENCY = 8;
 // means something keeps adding.
 const MAX_PASSES = 10;
 
-const RECORD_PATH = fileURLToPath(new URL('../.admin-rename.json', import.meta.url));
+export const RECORD_PATH = fileURLToPath(new URL('../.admin-rename.json', import.meta.url));
 
 const STORES = {
   favorites: { load: loadFavorites, update: updateFavorites },
@@ -37,7 +37,7 @@ const LOCK_PATH = fileURLToPath(new URL('../.album-action.lock', import.meta.url
 
 // Refused rather than queued: a second one is most likely a double click, and
 // what it was asked to do may no longer make sense after the first.
-const lockAlbumActions = createFileLock({ path: LOCK_PATH, timeoutMs: 0 });
+export const lockAlbumActions = createFileLock({ path: LOCK_PATH, timeoutMs: 0 });
 
 // Held from the first check to the last change, because each action trusts what
 // it checked at the start. The edit and queue locks are taken inside this one,
@@ -319,6 +319,9 @@ const assertCanRename = async ({ client, bucketName, from, to, waiting }) => {
 // Copies everything before deleting anything, so that a rename cut off at any
 // point leaves each photo under at least one name. Running it again finishes it.
 // `cdnError` is set only when the CDN could not be cleared.
+//
+// `whenMoved` is for a caller that keeps references of its own to the album. It
+// runs before the rename counts as finished, and again if that is resumed.
 export const renameAlbum = ({ lock = lockAlbumActions, ...options }) =>
   whileLocked(lock, () => renameLocked(options));
 
@@ -331,6 +334,7 @@ const renameLocked = async ({
   stores = STORES,
   clear = invalidateCdn,
   recordPath = RECORD_PATH,
+  whenMoved,
 }) => {
   // First, so that a damaged queue stops this before anything changes.
   const waiting = queue.load();
@@ -361,6 +365,7 @@ const renameLocked = async ({
     });
     await rekeyQueue(queue, from, to);
     await metadata.finish();
+    await whenMoved?.();
 
     // Not cleared after a failure: until this is published, the live list still
     // points at the old name, and the CDN's copies there are still right.

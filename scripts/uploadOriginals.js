@@ -1,10 +1,12 @@
 import { createReadStream, statSync } from 'fs';
+import { fileURLToPath } from 'url';
 import { basename } from 'path';
 import { HeadObjectCommand } from '@aws-sdk/client-s3';
 import { mapWithConcurrency } from './concurrency.js';
 import { uploadToS3, contentTypeFor } from './upload.js';
 import { listAlbumKeys } from './s3list.js';
 import { invalidateCdn } from './cdn.js';
+import { createFileLock } from './fileLock.js';
 
 // Shared by the upload:originals command and the admin server, which runs for a
 // long time: nothing here prints, exits or sets the exit code.
@@ -53,6 +55,16 @@ const assertStored = async (client, bucketName, { key, localPath }) => {
   }
 };
 
+// ── one run at a time ─────────────────────────────────────────────────────────
+
+const LOCK_PATH = fileURLToPath(new URL('../.originals.lock', import.meta.url));
+
+// For every program that calls uploadOriginals to hold while it does. Two at once
+// could be sending an older and a newer original of the same photo. If the older
+// landed last, S3 would keep that one, and the newer one's only copy would
+// already be gone.
+export const lockOriginals = createFileLock({ path: LOCK_PATH, timeoutMs: 0 });
+
 // ── upload ────────────────────────────────────────────────────────────────────
 
 // Takes the hooks uploadPhotos takes, and two for a caller that lists the items
@@ -64,7 +76,8 @@ const assertStored = async (client, bucketName, { key, localPath }) => {
 //   the items in place of the ones given.
 //
 // `bucketName` may be a function, asked only if there is something to upload.
-// `cdnError` is set only when the CDN could not be cleared.
+// `cdnError` is set only when the CDN could not be cleared. `retry` takes
+// withRetry's options.
 export const uploadOriginals = async ({
   client,
   bucketName,
@@ -76,6 +89,7 @@ export const uploadOriginals = async ({
   clear = invalidateCdn,
   isStaged = () => false,
   removeStaged,
+  retry,
 }) => {
   const stated = entries.map(entry => ({ entry, size: sizeOf(entry.localPath) }));
   const dropped = stated.filter(({ size }) => size === null).map(({ entry }) => entry);
@@ -116,6 +130,7 @@ export const uploadOriginals = async ({
         contentType: contentTypeFor(item.localPath),
         createBody: () => createReadStream(item.localPath),
       }, {
+        retry,
         onAttemptStart: () => itemHooks.onProgress?.(item, 0),
         onProgress: (loaded) => itemHooks.onProgress?.(item, loaded),
         onRetry: ({ attempt, attempts }) => {
