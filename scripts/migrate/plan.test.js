@@ -82,9 +82,15 @@ test('changedKeys finds what was replaced or removed between two listings', () =
   assert.deepEqual(changedKeys(before, after), ['italy/etag.jpg', 'italy/date.jpg', 'italy/gone.jpg']);
 });
 
-test('assertBeforeCutover allows the CloudFront address', () => {
+test('assertBeforeCutover allows any other host', () => {
   assertBeforeCutover('https://d111111abcdef8.cloudfront.net');
 });
+
+// And never what to set to get past the check.
+const assertSaysMoved = ({ message }) => {
+  assert.match(message, /finished on 2026-12-24\. S3 is the newer side/);
+  assert.doesNotMatch(message, /CloudFront|should be/i);
+};
 
 test('assertBeforeCutover refuses the live host however it is written', () => {
   for (const url of [
@@ -96,14 +102,21 @@ test('assertBeforeCutover refuses the live host however it is written', () => {
   ]) {
     assert.throws(
       () => assertBeforeCutover(url),
-      /already moved to AWS.*overwrite newer favorites, covers and photos.*CloudFront address/s,
-      url,
+      (error) => {
+        assert.match(error.message, /already moved to AWS.*overwrite newer favorites, covers and photos/s, url);
+        assertSaysMoved(error);
+        return true;
+      },
     );
   }
 });
 
 test('assertBeforeCutover refuses when it cannot tell', () => {
   for (const url of [undefined, '', 'photos.joneisen.me', 'photos.joneisen.me:443', 'not a url']) {
-    assert.throws(() => assertBeforeCutover(url), /PHOTOS_PUBLIC_URL.*CloudFront address/s, String(url));
+    assert.throws(() => assertBeforeCutover(url), (error) => {
+      assert.match(error.message, /PHOTOS_PUBLIC_URL is missing or not a URL/, String(url));
+      assertSaysMoved(error);
+      return true;
+    });
   }
 });

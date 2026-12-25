@@ -1,6 +1,9 @@
-// Copies the photo bucket from R2 to S3 and checks the result. Safe to re-run:
-// it copies only what is missing or changed. R2 is only read. Refuses to run
-// after cutover.
+// Do not run this. It copied the photo bucket from R2 to S3 for the move to AWS,
+// which finished on 2026-12-24. S3 is the newer side now, and another copy would
+// overwrite what has changed there since. It refuses to run while
+// PHOTOS_PUBLIC_URL is the live site's address, and is kept only as long as R2 is.
+//
+// It copies what is missing or changed, checks the result, and only reads R2.
 //
 //   npm run migrate:copy
 //   npm run migrate:copy -- --prune   # also delete from S3 what R2 does not have
@@ -116,9 +119,9 @@ const reportFailures = (log, failures) => {
 
 // ── pruning ───────────────────────────────────────────────────────────────────
 
-// Until cutover this branch's commands write to S3 only, so an extra object may
-// be the sole copy of something rather than a leftover.
-const WHY_EXTRA = 'Each was either deleted from R2, or written to S3 from this branch and not saved anywhere else in the cloud.';
+// S3 is the newer side since the move, so an extra object is most likely the sole
+// copy of something rather than a leftover.
+const WHY_EXTRA = 'S3 has been the newer side since the move finished on 2026-12-24. Each was most likely added to S3 since, and is not saved anywhere else in the cloud.';
 
 const askToDelete = async () => {
   const prompt = createInterface({ input: process.stdin, output: process.stdout });

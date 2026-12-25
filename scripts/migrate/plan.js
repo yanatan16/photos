@@ -4,7 +4,7 @@ import { LENS_OVERRIDES_KEY } from '../lensOverridesStore.js';
 import { EXIF_CACHE_KEY } from '../exifStore.js';
 
 const LIVE_HOST = 'photos.joneisen.me';
-const BEFORE_CUTOVER = 'Before cutover, PHOTOS_PUBLIC_URL should be the CloudFront address.';
+const MOVED = 'The move to AWS finished on 2026-12-24. S3 is the newer side, so there is nothing left to copy from R2.';
 
 const hostOf = (url) => {
   try {
@@ -15,16 +15,17 @@ const hostOf = (url) => {
   }
 };
 
-// Once the live site is on AWS, S3 is the newer side and copying from R2 would
-// destroy what has changed since. Cutover points PHOTOS_PUBLIC_URL at the live
-// host, so that is the sign; without a readable value there is no telling.
+// The live site is on AWS, so S3 is the newer side, and copying from R2 would
+// destroy what has changed since. Cutover pointed PHOTOS_PUBLIC_URL at the live
+// host, so that is the sign; without a readable value there is no telling. The
+// messages do not say which value would pass: with it, the copy would run.
 export const assertBeforeCutover = (publicUrl) => {
   const host = hostOf(publicUrl);
   if (!host) {
-    throw new Error(`Cannot tell whether the site has moved to AWS: PHOTOS_PUBLIC_URL is missing or not a URL. ${BEFORE_CUTOVER}`);
+    throw new Error(`Refusing to copy: PHOTOS_PUBLIC_URL is missing or not a URL. ${MOVED}`);
   }
   if (host === LIVE_HOST) {
-    throw new Error(`Refusing to copy: the site has already moved to AWS, and copying from R2 again would overwrite newer favorites, covers and photos. ${BEFORE_CUTOVER}`);
+    throw new Error(`Refusing to copy: the site has already moved to AWS, and copying from R2 again would overwrite newer favorites, covers and photos. ${MOVED}`);
   }
 };
 
