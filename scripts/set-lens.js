@@ -1,3 +1,4 @@
+import './env.js';
 import { updateLensOverrides } from './lensOverridesStore.js';
 import { setLensOverride } from './lensOverrides.js';
 import { favoriteKey as photoKey } from './favorites.js';

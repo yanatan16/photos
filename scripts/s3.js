@@ -1,3 +1,4 @@
+import './env.js';
 import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { createS3Client, getBucketName } from './s3client.js';
 import { formatBytes } from './format.js';

@@ -1,3 +1,4 @@
+import './env.js';
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { pathToFileURL } from 'url';
 import { createS3Client, getBucketName } from './s3client.js';

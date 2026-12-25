@@ -1,3 +1,4 @@
+import './env.js';
 import { loadFavorites, updateFavorites } from './favoritesStore.js';
 import { toggleFavorite, albumSlugFromKey, filenameFromKey } from './favorites.js';
 import { loadCovers, updateCovers } from './coversStore.js';

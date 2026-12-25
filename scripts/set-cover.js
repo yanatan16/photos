@@ -1,3 +1,4 @@
+import './env.js';
 import { updateCovers } from './coversStore.js';
 import { assertNotRenaming } from './albumActions.js';
 import { publishAfterChange } from './publishList.js';

@@ -5,6 +5,7 @@
 //   npm run migrate:copy
 //   npm run migrate:copy -- --prune   # also delete from S3 what R2 does not have
 
+import '../env.js';
 import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { createInterface } from 'readline/promises';
 import { Readable } from 'stream';

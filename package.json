@@ -16,6 +16,8 @@
     "upload": "node scripts/upload-photos.js",
     "upload:originals": "node scripts/upload-originals.js",
     "publish": "node scripts/publish.js",
+    "admin": "node scripts/admin/index.js",
+    "admin:demo": "node scripts/admin/demo.js",
     "migrate:copy": "node scripts/migrate/copy.js",
     "migrate:compare": "node scripts/migrate/compare.js",
     "build:site": "vite build",

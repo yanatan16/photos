@@ -1,4 +1,4 @@
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { Readable } from 'stream';
 
 // An in-memory S3 for tests: enough of the client for the commands the scripts
@@ -39,6 +39,8 @@ export const createFakeS3 = (initial = {}) => {
   const objects = new Map(Object.entries(initial).map(([key, body]) => [key, Buffer.from(body)]));
   const details = new Map();
   const failures = new Map();
+  // Uploads in several parts that are not finished: ID → its input and its parts.
+  const multiparts = new Map();
   const started = new Date();
 
   const failureId = (commandName, key) => `${commandName} ${key}`;
@@ -64,6 +66,27 @@ export const createFakeS3 = (initial = {}) => {
     },
     HeadObjectCommand: ({ Key }) => describe(Key, 'NotFound'),
     PutObjectCommand: async (input) => store(input.Key, await toBuffer(input.Body), input),
+    CreateMultipartUploadCommand: (input) => {
+      const UploadId = `upload-${randomUUID()}`;
+      multiparts.set(UploadId, { input, parts: new Map() });
+      return { UploadId };
+    },
+    UploadPartCommand: async ({ UploadId, PartNumber, Body }) => {
+      const body = await toBuffer(Body);
+      multiparts.get(UploadId).parts.set(PartNumber, body);
+      return { ETag: etagOf(body) };
+    },
+    CompleteMultipartUploadCommand: ({ Key, UploadId, MultipartUpload: { Parts } }) => {
+      const { input, parts } = multiparts.get(UploadId);
+      multiparts.delete(UploadId);
+      store(Key, Buffer.concat(Parts.map(({ PartNumber }) => parts.get(PartNumber))), input);
+      details.set(Key, { ...details.get(Key), parts: parts.size });
+      return { ETag: describe(Key, 'NoSuchKey').ETag };
+    },
+    AbortMultipartUploadCommand: ({ UploadId }) => {
+      multiparts.delete(UploadId);
+      return {};
+    },
     CopyObjectCommand: (input) => {
       const [, ...path] = input.CopySource.replace(/^\//, '').split('/');
       const source = decodeURIComponent(path.join('/'));

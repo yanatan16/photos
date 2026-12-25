@@ -43,6 +43,9 @@ public/albums.json
 .staged-originals/
 .admin-state.json*
 
+# The admin page, built each time the admin opens
+.admin-dist/
+
 # Held while the admin is open
 .admin.lock*
 

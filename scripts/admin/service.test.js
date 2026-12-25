@@ -5,7 +5,7 @@ import { dirname, join } from 'path';
 import { PassThrough, Readable } from 'stream';
 import { setImmediate as nextTurn, setTimeout as delay } from 'timers/promises';
 import sharp from 'sharp';
-import { createService } from './service.js';
+import { createService, liveDependencies } from './service.js';
 import { createStaging } from './staging.js';
 import { createFileLock } from '../fileLock.js';
 import { createPendingQueue } from '../pendingOriginals.js';
@@ -1206,4 +1206,21 @@ test('at most 20 jobs are kept', async (t) => {
   const { jobs } = await service.status();
   assert.equal(jobs.length, 20);
   assert.equal(jobs.at(-1).album, 'album-21');
+});
+
+// Nothing is touched before start(), so this is safe with made-up settings.
+test('the live dependencies are all there', (t) => {
+  const settings = { PHOTOS_BUCKET: 'bucket', PHOTOS_PUBLIC_URL: 'https://photos.invalid/' };
+  const before = Object.fromEntries(Object.keys(settings).map(name => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, settings);
+
+  const deps = liveDependencies();
+  assert.equal(deps.publicUrl, 'https://photos.invalid');
+  createService(deps);
 });

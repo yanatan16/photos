@@ -1,3 +1,4 @@
+import './env.js';
 import { basename } from 'path';
 import { createS3Client, getBucketName } from './s3client.js';
 import { parseConcurrencyFlag } from './concurrency.js';

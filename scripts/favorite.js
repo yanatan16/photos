@@ -1,3 +1,4 @@
+import './env.js';
 import { updateFavorites } from './favoritesStore.js';
 import { toggleFavorite, favoriteKey } from './favorites.js';
 import { assertNotRenaming } from './albumActions.js';

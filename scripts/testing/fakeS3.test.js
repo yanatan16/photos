@@ -99,3 +99,21 @@ test('uploadToS3 works against it, from a buffer or a stream', async () => {
   assert.equal(s3.objects.get('a/1.jpg').toString(), 'one');
   assert.equal(s3.objects.get('a/2.jpg').toString(), 'two');
 });
+
+// Larger than one part, so lib-storage sends it as several.
+test('uploadToS3 works against it for a large original', async () => {
+  const s3 = createFakeS3();
+  const body = Buffer.alloc(12 * 1024 * 1024, 'photo');
+  const loaded = [];
+
+  await uploadToS3(s3.client, 'bucket', {
+    key: 'a/1.jpg', contentType: 'image/jpeg', createBody: () => Readable.from([body]),
+  }, { onProgress: (bytes) => loaded.push(bytes) });
+
+  assert.ok(s3.objects.get('a/1.jpg').equals(body));
+  assert.deepEqual([...s3.objects.keys()], ['a/1.jpg']);
+  assert.equal(loaded.length, 3);
+  const { ETag, ContentType } = await send(s3, HeadObjectCommand, { Key: 'a/1.jpg' });
+  assert.match(ETag, /-3"$/);
+  assert.equal(ContentType, 'image/jpeg');
+});
