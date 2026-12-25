@@ -3,10 +3,16 @@ import assert from 'node:assert/strict';
 import { once } from 'events';
 import { request } from 'http';
 import { connect } from 'net';
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync, readdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { setTimeout as delay } from 'timers/promises';
 import { createAdminServer } from './http.js';
 import { AdminError } from './errors.js';
+import { createService } from './service.js';
+import { createStaging } from './staging.js';
+import { createFileLock } from '../fileLock.js';
+import { createPendingQueue } from '../pendingOriginals.js';
+import { createFakeS3 } from '../testing/fakeS3.js';
 import { tempDir } from '../testing/tempDir.js';
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
@@ -32,7 +38,7 @@ const recordingService = (methods = {}) => {
   return { service, calls };
 };
 
-const setUp = async (t, { methods, handleOther } = {}) => {
+const setUp = async (t, { methods, handleOther, silence, service: given } = {}) => {
   const parent = tempDir(t);
   const pageDir = join(parent, 'page');
   mkdirSync(join(pageDir, 'assets'), { recursive: true });
@@ -42,7 +48,7 @@ const setUp = async (t, { methods, handleOther } = {}) => {
   writeFileSync(join(parent, '.env'), 'SECRET=1');
 
   const { service, calls } = recordingService(methods);
-  const server = createAdminServer({ service, pageDir, port: 0, handleOther });
+  const server = createAdminServer({ service: given ?? service, pageDir, port: 0, handleOther, silence });
   await once(server, 'listening');
   t.after(() => {
     server.close();
@@ -253,6 +259,128 @@ test('an upload the browser gives up on fails the copy', async (t) => {
   req.destroy();
 
   assert.ok(await failure);
+});
+
+// The end of the file is still in the request then, not yet passed on.
+test('an upload whose browser goes once it has all been sent fails the copy', async (t) => {
+  for (const size of [150_000, 160_000]) {
+    let settle;
+    const outcome = new Promise(resolve => { settle = resolve; });
+    const { open, own } = await setUp(t, {
+      methods: {
+        stagePhoto: async ({ stream }) => {
+          await delay(200);
+          await readAll(stream).then(text => settle(text.length), settle);
+          return {};
+        },
+      },
+    });
+    const req = open('PUT', '/api/albums/fall/photos/a.jpg', { Origin: own, 'Content-Length': size });
+    req.on('error', () => {});
+    req.end(Buffer.alloc(size));
+    await delay(80);
+    req.destroy();
+
+    const result = await Promise.race([outcome, delay(2000, 'still waiting')]);
+    assert.ok(result instanceof Error, `${size}: ${result}`);
+  }
+});
+
+test('the album is free again after such an upload, with nothing kept of it', async (t) => {
+  const dir = tempDir(t);
+  const s3 = createFakeS3({ 'fall/.web/b.jpg': 'web b' });
+  const lock = (name) => createFileLock({ path: join(dir, name), timeoutMs: 0 });
+  const service = createService({
+    createClient: () => ({
+      ...s3.client,
+      send: async (command) => {
+        await delay(200);
+        return s3.client.send(command);
+      },
+    }),
+    bucketName: 'bucket',
+    publicUrl: 'https://photos.invalid',
+    queue: createPendingQueue({ path: join(dir, 'queue.json') }),
+    staging: createStaging({ dir: join(dir, 'staged'), statePath: join(dir, 'state.json') }),
+    recordPath: join(dir, 'rename.json'),
+    lockAdmin: lock('admin.lock'),
+    lockAlbums: lock('albums.lock'),
+    lockEdits: lock('edits.lock'),
+    lockOriginals: lock('originals.lock'),
+    clear: async () => {},
+    publish: async () => {},
+  });
+  await service.start();
+  t.after(() => service.stop());
+
+  const { open, own, get, send } = await setUp(t, { service });
+  const req = open('PUT', '/api/albums/fall/photos/a.jpg', { Origin: own, 'Content-Length': 150_000 });
+  req.on('error', () => {});
+  req.end(Buffer.alloc(150_000));
+  await delay(80);
+  assert.equal((await send('DELETE', '/api/albums/fall')).body.code, 'busy');
+  req.destroy();
+  await delay(400);
+
+  assert.deepEqual(readdirSync(join(dir, 'staged')), []);
+  const { stagedBytes, interrupted } = (await get('/api/status')).body;
+  assert.deepEqual({ stagedBytes, interrupted }, { stagedBytes: 0, interrupted: [] });
+  assert.equal((await send('DELETE', '/api/albums/fall')).status, 200);
+});
+
+// ── bodies that never come ────────────────────────────────────────────────────
+
+test('a body that never comes is given up on', async (t) => {
+  let copy;
+  const copied = new Promise(resolve => { copy = resolve; });
+  const { open, own, calls } = await setUp(t, {
+    silence: { photo: 60, other: 60 },
+    methods: { stagePhoto: async ({ stream }) => { copy(await readAll(stream).catch(error => error)); return {}; } },
+  });
+  const json = { 'Content-Type': 'application/json' };
+  const stalled = [
+    ['POST', '/api/albums', json],
+    // Refused, or needing no body, so only thrown away.
+    ['POST', '/api/nothing', {}],
+    ['POST', '/api/publish', {}],
+    ['PUT', '/api/albums/fall/photos/a.jpg', {}],
+  ];
+  for (const [method, path, headers] of stalled) {
+    const req = open(method, path, { Origin: own, 'Content-Length': 100, ...headers });
+    req.write('{');
+    const [error] = await Promise.race([once(req, 'error'), delay(2000, ['still waiting'])]);
+    assert.ok(error instanceof Error, `${method} ${path}: ${error}`);
+  }
+  assert.match((await copied).message, /stopped sending/);
+  assert.ok(!calls.some(([name]) => name === 'createAlbum'));
+});
+
+test('a slow body, a slow service or a slow reader is not given up on', async (t) => {
+  const { open, own, answerOf, send } = await setUp(t, {
+    silence: { photo: 100, other: 100 },
+    methods: {
+      deleteAlbum: async () => { await delay(350); return {}; },
+      stagePhoto: async ({ stream }) => {
+        await delay(350);
+        return { size: (await readAll(stream)).length };
+      },
+    },
+  });
+  const req = open('POST', '/api/albums', { Origin: own, 'Content-Type': 'application/json', 'Content-Length': 13 });
+  const answer = answerOf(req);
+  for (const part of ['{"na', 'me":', '"ab"', '}']) {
+    req.write(part);
+    await delay(60);
+  }
+  req.end();
+  assert.equal((await answer).status, 200);
+
+  assert.equal((await send('DELETE', '/api/albums/fall')).status, 200);
+  // With a body that this address does not read.
+  assert.equal((await send('DELETE', '/api/albums/fall', { body: '{}' })).status, 200);
+  const size = 4 * 1024 * 1024;
+  const staged = await send('PUT', '/api/albums/fall/photos/a.jpg', { body: 'x'.repeat(size) });
+  assert.deepEqual(staged.body, { size });
 });
 
 test('a refused upload is answered, whether refused before or during the copy', async (t) => {

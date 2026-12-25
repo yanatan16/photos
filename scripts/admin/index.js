@@ -11,7 +11,8 @@ import { startAdmin } from './startup.js';
 const PORT = 5180;
 const PAGE_DIR = fileURLToPath(new URL('../../.admin-dist', import.meta.url));
 
-const run = () => startAdmin({
+// async, so that a missing setting is reported below like any other failure.
+const run = async () => startAdmin({
   service: createService(liveDependencies()),
   port: PORT,
   pageDir: PAGE_DIR,

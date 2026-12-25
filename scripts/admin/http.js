@@ -16,6 +16,10 @@ const MAX_JSON_BYTES = 1024 * 1024;
 
 const HEADERS_TIMEOUT_MS = 60_000;
 
+// How long a body may bring nothing before its sender is given up on, or up to
+// twice that. A photo may come from a disk that has to wake, or a network drive.
+const SILENCE_MS = { photo: 5 * 60_000, other: 30_000 };
+
 const CONTENT_SECURITY_POLICY =
   "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
 
@@ -100,6 +104,20 @@ const drain = (req) => {
   req.resume();
 };
 
+// Closes the connection of a sender that has gone quiet: nothing would ever end
+// its request. Time counts only while the body is being read and is not all here,
+// so a slow service, or a disk slower than the browser, does not end one.
+const limitSilence = (req, ms) => {
+  let seen = null;
+  const timer = setInterval(() => {
+    const isWaiting = !req.complete && req.readableFlowing === true;
+    const { bytesRead } = req.socket;
+    if (isWaiting && seen === bytesRead) req.destroy();
+    seen = isWaiting ? bytesRead : null;
+  }, ms);
+  req.on('close', () => clearInterval(timer));
+};
+
 const readText = (req) => new Promise((resolve, reject) => {
   const chunks = [];
   let size = 0;
@@ -141,8 +159,9 @@ const withFileBody = async (req, use) => {
   // An error that nothing listens for would end the program.
   body.on('error', () => {});
   const onClose = () => {
-    // Otherwise half a file would be kept as if it were whole.
-    if (!req.complete) body.destroy(new Error('The browser stopped sending the file.'));
+    // Otherwise the copy would wait for ever for the rest. `req.complete` would not
+    // do: the end of the file may have arrived without having been passed on.
+    if (!body.writableEnded) body.destroy(new Error('The browser stopped sending the file.'));
   };
   req.on('close', onClose);
   // Has to happen at once, as nothing else would read the rest.
@@ -233,7 +252,9 @@ const answerPage = async ({ req, pageDir, segments }) => {
 // `handleOther({ method, segments })` may answer what is not under /api, with
 // `{ type, body }`, or null to leave it to the page's files. It gets only
 // requests that passed the same checks.
-export const createAdminServer = ({ service, pageDir, port, handleOther = async () => null }) => {
+export const createAdminServer = ({
+  service, pageDir, port, handleOther = async () => null, silence = SILENCE_MS,
+}) => {
   let ownPort;
 
   const answer = async (req) => {
@@ -256,6 +277,7 @@ export const createAdminServer = ({ service, pageDir, port, handleOther = async 
   };
 
   const server = createServer(async (req, res) => {
+    limitSilence(req, req.method === 'PUT' ? silence.photo : silence.other);
     let result;
     try {
       result = await answer(req);
@@ -267,7 +289,7 @@ export const createAdminServer = ({ service, pageDir, port, handleOther = async 
   });
 
   // Node allows a whole request five minutes, and a large photo from a slow disk
-  // may need more. Without a value of its own, the limit on headers would go too.
+  // may need more: limitSilence stands in for that. Without a value of its own, the limit on headers would go too.
   server.requestTimeout = 0;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
 

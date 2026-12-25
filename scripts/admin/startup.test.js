@@ -4,12 +4,13 @@ import { EventEmitter, once } from 'events';
 import { createServer } from 'http';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
+import { setTimeout as delay } from 'timers/promises';
 import { AdminError } from './errors.js';
 import { startAdmin } from './startup.js';
 import { tempDir } from '../testing/tempDir.js';
 
 // Notes each step in order. `failing` is a step that throws.
-const setUp = (t, { failing = {}, jobs = [], port = 0 } = {}) => {
+const setUp = (t, { failing = {}, jobs = [], port = 0, onBuild, checkSignIn, signInTimeoutMs } = {}) => {
   const pageDir = tempDir(t);
   const steps = [];
   const lines = [];
@@ -27,9 +28,11 @@ const setUp = (t, { failing = {}, jobs = [], port = 0 } = {}) => {
       pageDir,
       buildPage: async () => {
         await step('build')();
+        await onBuild?.();
         writeFileSync(join(pageDir, 'index.html'), 'page');
       },
-      checkSignIn: step('check sign-in'),
+      checkSignIn: checkSignIn ?? step('check sign-in'),
+      signInTimeoutMs,
       openPage: async (address) => {
         await step('open')();
         lines.push(`opened ${address}`);
@@ -37,7 +40,8 @@ const setUp = (t, { failing = {}, jobs = [], port = 0 } = {}) => {
       log: (line) => { lines.push(line); },
       program,
     });
-    t.after(() => server.close());
+    t.after(() => server?.close());
+    if (!server) return null;
     return { server, address: `http://127.0.0.1:${server.address().port}` };
   };
   return { steps, lines, program, start };
@@ -66,6 +70,29 @@ test('a failed build closes the service', async (t) => {
   assert.deepEqual(steps, ['start', 'build', 'stop']);
 });
 
+test('a service that will not stop does not hide why the build failed', async (t) => {
+  const { lines, start } = setUp(t, { failing: { build: new Error('no such file'), stop: new Error('lock trouble') } });
+  await assert.rejects(start, /no such file/);
+  assert.ok(lines.includes('lock trouble'));
+});
+
+test('a signal during the build frees the lock, ends the program and opens nothing', async (t) => {
+  let finishBuild;
+  const building = new Promise(resolve => { finishBuild = resolve; });
+  const { steps, lines, program, start } = setUp(t, { onBuild: () => building });
+  const starting = start();
+  while (!steps.includes('build')) await delay(1);
+  const exited = once(program, 'exited');
+  program.emit('SIGINT');
+  assert.deepEqual(await exited, [0]);
+  assert.deepEqual(steps, ['start', 'build', 'status', 'stop']);
+
+  // A real program is gone by now.
+  finishBuild();
+  assert.equal(await starting, null);
+  assert.deepEqual(lines, []);
+});
+
 test('a port in use closes the service and says the admin may be open', async (t) => {
   const other = createServer().listen(0, '127.0.0.1');
   t.after(() => other.close());
@@ -82,6 +109,15 @@ test('an expired sign-in is reported and the admin opens anyway', async (t) => {
   await start();
   assert.equal(steps.at(-1), 'open');
   assert.ok(lines.some(line => line.includes('aws sso login --profile personal')));
+});
+
+test('a sign-in check that takes too long is left', async (t) => {
+  const { lines, start } = setUp(t, { checkSignIn: () => new Promise(() => {}), signInTimeoutMs: 20 });
+  const opened = await Promise.race([start(), delay(2000, 'still waiting')]);
+  assert.ok(opened.address);
+  assert.match(lines[0], /^Checking the AWS sign-in/);
+  assert.match(lines[1], /timed out/);
+  assert.ok(lines[2].includes(opened.address));
 });
 
 test('a browser that does not open is no reason to stop', async (t) => {

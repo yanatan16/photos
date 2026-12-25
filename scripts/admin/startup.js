@@ -1,4 +1,5 @@
 import { once } from 'events';
+import { setTimeout as delay } from 'timers/promises';
 import { fileURLToPath } from 'url';
 import { build } from 'vite';
 import { toAdminError } from './errors.js';
@@ -22,9 +23,24 @@ const describe = (error, port) => {
   return error;
 };
 
-const reportSignIn = async (checkSignIn, log) => {
+// Without a network the check can take minutes, and the admin opens either way.
+const withinTime = async (work, ms) => {
+  const timer = new AbortController();
+  const timeout = delay(ms, null, { signal: timer.signal }).then(() => {
+    throw new Error(`The check timed out after ${ms / 1000} seconds. This Mac may be offline.`);
+  });
   try {
-    await checkSignIn();
+    return await Promise.race([work, timeout]);
+  } finally {
+    timeout.catch(() => {});
+    timer.abort();
+  }
+};
+
+const reportSignIn = async ({ checkSignIn, timeoutMs, log }) => {
+  log('Checking the AWS sign-in…');
+  try {
+    await withinTime(checkSignIn(), timeoutMs);
   } catch (error) {
     const { message, command } = toAdminError(error);
     log(command ? `${message}\n  ${command}` : message);
@@ -33,14 +49,18 @@ const reportSignIn = async (checkSignIn, log) => {
 
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
-// Resolves to the server once it is open. If it cannot be opened, throws with
-// nothing left running. `openPage(address)` shows the page.
+// Resolves to the server once it is open, or null if closed before that. If it
+// cannot be opened, throws with nothing left running. `openPage(address)` shows
+// the page.
 export const startAdmin = async ({
   service, port, pageDir, buildPage: buildInto = buildPage, checkSignIn, openPage, handleOther,
-  log = console.log, program = process,
+  log = console.log, program = process, signInTimeoutMs = 10_000,
 }) => {
   // First, so that a second admin stops before it replaces the open one's page.
   await service.start().catch((error) => { throw describe(error, port); });
+
+  // Never throws, so that it cannot hide why the admin is closing.
+  const stop = () => service.stop().catch(error => log(error.message));
 
   let server;
   let isClosing = false;
@@ -60,21 +80,22 @@ export const startAdmin = async ({
     } catch {
       // Only the message above depends on it.
     }
-    await service.stop().catch(error => log(error.message));
+    await stop();
     program.exit(0);
   };
   for (const signal of SIGNALS) program.on(signal, close);
 
   try {
     await buildInto(pageDir);
+    if (isClosing) return null;
     server = createAdminServer({ service, pageDir, port, handleOther });
     await once(server, 'listening');
   } catch (error) {
-    await service.stop();
+    await stop();
     throw describe(error, port);
   }
 
-  if (checkSignIn) await reportSignIn(checkSignIn, log);
+  if (checkSignIn) await reportSignIn({ checkSignIn, timeoutMs: signInTimeoutMs, log });
   const address = addressOf(server.address().port);
   log(`Photos admin: ${address}\nPress Ctrl-C to close it.`);
   // The address is in the terminal too, so this need not work.
