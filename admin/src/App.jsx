@@ -24,6 +24,7 @@ const useHash = () => {
 const Header = ({ status, busy }) => {
   const { originals, jobs, publish } = status ?? { originals: { count: 0, bytes: 0 }, jobs: [], publish: {} };
   const isSending = busy.has('originals') || jobs.some(({ kind, state }) => kind === 'originals' && state === 'running');
+  const isRenaming = Boolean(status?.unfinishedRename);
   const isPublishing = busy.has('publish') || publish.state === 'running';
   return (
     <header className="site-bar">
@@ -36,13 +37,16 @@ const Header = ({ status, busy }) => {
               : `${count(originals.count, 'original')} waiting (${formatBytes(originals.bytes)})`}
           </span>
         )}
-        <Button isBusy={isSending} disabled={!isSending && originals.count === 0} onClick={admin.startOriginals}>
+        <Button isBusy={isSending} disabled={!isSending && (originals.count === 0 || isRenaming)} onClick={admin.startOriginals}>
           {isSending ? 'Uploading originals…' : 'Upload originals'}
         </Button>
         <Button isBusy={isPublishing} disabled={!status} onClick={admin.publish}>
           {isPublishing ? 'Publishing…' : 'Publish albums'}
         </Button>
       </div>
+      {isRenaming && originals.count > 0 && (
+        <p className="site-bar-note">Originals can be uploaded once the rename is finished.</p>
+      )}
       {publish.state === 'running' && publish.message && <p className="site-bar-note">{publish.message}</p>}
     </header>
   );

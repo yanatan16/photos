@@ -83,11 +83,16 @@ publishes at once; there is no test copy, and agents must not run it.
   delete the file the error names (and its `.takeover`) once nothing is running.
   Never delete a record to clear an error, and never delete `.staged-originals/`
   by hand: it can hold the only copy of an original.
-- `upload:originals` refuses to run while originals are uploading anywhere or a
-  whole album is being renamed or deleted. While it runs, every whole-album
-  rename or delete is refused. While the admin uploads originals, `s3 mv`/`rm`
-  of an album are refused, but the admin refuses only the albums in its upload.
-- While a rename is unfinished, edits to both names (and `process`) are refused.
+- `upload:originals` refuses to run while originals are uploading anywhere, the
+  admin is deleting a photo, or a whole album is being renamed or deleted. While
+  it runs, the admin refuses to delete photos, and every whole-album rename or
+  delete is refused, except of an album that has never been uploaded. While the
+  admin uploads originals, `s3 mv`/`rm` of an album are refused, but the admin
+  refuses only the albums in its upload.
+- Never run `s3 mv`/`rm` on an album while photos are being added to it (admin or
+  `upload`): nothing prevents it, and it can split the album.
+- While a rename is unfinished, edits to both names, `process` and every upload
+  of originals (admin or `upload:originals`, any album) are refused.
   Finish it in the admin if started there, else repeat the `s3 mv`.
 - `s3 mv` renames albums only to an unused name (no merging) and does not move
   subfolders. Renaming breaks old links. Deleted files that were in S3 are

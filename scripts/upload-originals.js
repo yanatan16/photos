@@ -4,6 +4,7 @@ import { createS3Client, getBucketName } from './s3client.js';
 import { parseConcurrencyFlag } from './concurrency.js';
 import { createHookedDisplay } from './progress.js';
 import { warnCdnNotCleared } from './cdn.js';
+import { RECORD_PATH, assertNoUnfinishedRename } from './albumActions.js';
 import { createPendingQueue } from './pendingOriginals.js';
 import { lockOriginals, uploadOriginals } from './uploadOriginals.js';
 
@@ -39,7 +40,7 @@ export const reportPending = ({ failures, queue }) => {
 
 // ── main ──────────────────────────────────────────────────────────────────────
 
-const drain = async (queue, concurrency) => {
+const drain = async ({ queue, concurrency, upload }) => {
   let display;
   const hooks = {
     onPlan: ({ dropped }) => {
@@ -58,10 +59,7 @@ const drain = async (queue, concurrency) => {
   let results;
   let cdnError;
   try {
-    ({ results, cdnError } = await uploadOriginals({
-      client: createS3Client(),
-      // Not looked up unless needed: dropping missing files needs no bucket.
-      bucketName: getBucketName,
+    ({ results, cdnError } = await upload({
       queue,
       concurrency: concurrency ?? DEFAULT_CONCURRENCY,
       hooks,
@@ -81,23 +79,35 @@ const drain = async (queue, concurrency) => {
   reportPending({ failures, queue });
 };
 
-const run = async () => {
-  const { concurrency } = parseConcurrencyFlag(process.argv.slice(2));
-  const queue = createPendingQueue();
-
+// No defaults, so that a test which forgets one does not reach the real thing.
+export const uploadPending = async ({ queue, lock, recordPath, concurrency, upload }) => {
   if (queue.load().length === 0) {
     console.log('No originals pending.');
     return;
   }
 
-  const release = await lockOriginals().catch((error) => {
-    throw new Error(`Originals are already being uploaded, or an album is being renamed or deleted. Try again when that is done.\n${error.message}`, { cause: error });
+  const release = await lock().catch((error) => {
+    throw new Error(`Originals are already being uploaded, or a photo or album is being renamed or deleted. Try again when that is done.\n${error.message}`, { cause: error });
   });
   try {
-    await drain(queue, concurrency);
+    // Only now: no rename can begin while the lock is held.
+    assertNoUnfinishedRename({ recordPath });
+    await drain({ queue, concurrency, upload });
   } finally {
     release();
   }
+};
+
+const run = async () => {
+  const { concurrency } = parseConcurrencyFlag(process.argv.slice(2));
+  await uploadPending({
+    queue: createPendingQueue(),
+    lock: lockOriginals,
+    recordPath: RECORD_PATH,
+    concurrency,
+    // The bucket is not looked up unless needed: dropping missing files needs none.
+    upload: (options) => uploadOriginals({ client: createS3Client(), bucketName: getBucketName, ...options }),
+  });
 };
 
 // ── entry point ───────────────────────────────────────────────────────────────

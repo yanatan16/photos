@@ -289,7 +289,8 @@ export const createAdminServer = ({
   });
 
   // Node allows a whole request five minutes, and a large photo from a slow disk
-  // may need more: limitSilence stands in for that. Without a value of its own, the limit on headers would go too.
+  // may need more: limitSilence stands in for that. Without a value of its own, the
+  // limit on headers would go too.
   server.requestTimeout = 0;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
 

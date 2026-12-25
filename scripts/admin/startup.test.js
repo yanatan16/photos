@@ -10,7 +10,7 @@ import { startAdmin } from './startup.js';
 import { tempDir } from '../testing/tempDir.js';
 
 // Notes each step in order. `failing` is a step that throws.
-const setUp = (t, { failing = {}, jobs = [], port = 0, onBuild, checkSignIn, signInTimeoutMs } = {}) => {
+const setUp = (t, { failing = {}, jobs = [], isUnpublished = false, port = 0, onBuild, checkSignIn, signInTimeoutMs } = {}) => {
   const pageDir = tempDir(t);
   const steps = [];
   const lines = [];
@@ -23,7 +23,7 @@ const setUp = (t, { failing = {}, jobs = [], port = 0, onBuild, checkSignIn, sig
 
   const start = async () => {
     const server = await startAdmin({
-      service: { start: step('start'), stop: step('stop'), status: step('status', { jobs }) },
+      service: { start: step('start'), stop: step('stop'), status: step('status', { jobs }), mayBeUnpublished: async () => isUnpublished },
       port,
       pageDir,
       buildPage: async () => {
@@ -137,7 +137,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     program.emit(signal);
     assert.deepEqual(await exited, [0]);
     assert.equal(steps.filter(step => step === 'stop').length, 1);
-    assert.ok(!lines.some(line => /upload/i.test(line)));
+    assert.ok(!lines.some(line => /upload|may not be live/i.test(line)));
     await assert.rejects(fetch(address));
   });
 }
@@ -149,6 +149,18 @@ test('closing during an upload says that it can be resumed', async (t) => {
   program.emit('SIGINT');
   await exited;
   assert.ok(lines.some(line => /upload.*resume/i.test(line)));
+});
+
+test('closing before the last changes are live says so, even if the status cannot be read', async (t) => {
+  const expected = 'Your last changes may not be live. Open the admin and choose Publish albums, or run `npm run publish`.';
+  for (const failing of [{}, { status: new Error('damaged') }]) {
+    const { lines, program, start } = setUp(t, { isUnpublished: true, failing });
+    await start();
+    const exited = once(program, 'exited');
+    program.emit('SIGINT');
+    await exited;
+    assert.equal(lines.filter(line => line.trim() === expected).length, 1);
+  }
 });
 
 test('a status that cannot be read does not keep the program open', async (t) => {

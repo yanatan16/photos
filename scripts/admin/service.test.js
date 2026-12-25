@@ -945,7 +945,164 @@ test('while a rename is unfinished, both albums are left alone until it is finis
   assert.deepEqual(staging.uploads().map(({ key }) => key), ['autumn/c.jpg']);
 });
 
+// The rename is cut off with one photo under both names, or under the old one
+// alone, and a newer original of it waiting.
+for (const [step, command, key] of [
+  ['copying', 'CopyObjectCommand', 'autumn/.web/a.jpg'],
+  ['deleting', 'DeleteObjectCommand', 'fall/a.jpg'],
+]) {
+  test(`originals wait for a rename that was cut off while ${step}, which can then be finished`, async (t) => {
+    const { service, upload, finished, s3, queue, deps } = await setUp(t);
+    await upload(['fall/a.jpg'], { replace: true, body: NEWER_IMAGE });
+    s3.failOn(command, key, new Error('socket hang up'));
+    await assert.rejects(service.renameAlbum({ from: 'fall', name: 'Autumn' }), /stopped partway/);
+    s3.failOn(command, key, null);
+    const before = new Map(s3.objects);
+
+    await assert.rejects(service.startOriginals(), (error) =>
+      refused(409, 'renaming')(error) && /"fall" to "autumn" is unfinished\. Finish it first/.test(error.message));
+    assert.deepEqual(s3.objects, before);
+    assert.equal(queue.load().length, 1);
+    // Not left held.
+    (await deps.lockOriginals())();
+
+    assert.deepEqual(await service.finishRename(), { slug: 'autumn' });
+    assert.equal((await finished(await service.startOriginals())).state, 'done');
+    assert.deepEqual(s3.objects.get('autumn/a.jpg'), NEWER_IMAGE);
+    assert.equal(s3.objects.has('fall/a.jpg'), false);
+  });
+}
+
+test('originals of any album wait for an unfinished rename, and for one under way here', async (t) => {
+  const { service, upload, hooks, s3 } = await setUp(t, { objects: { ...FALL, 'other/.web/a.jpg': 'web', 'exif-cache.json': '{"fall/a.jpg":{},"fall/b.jpg":{},"other/a.jpg":{}}' } });
+  await upload(['other/c.jpg']);
+  const { reached, release } = pause(hooks, 'CopyObjectCommand', 'autumn/a.jpg');
+  s3.failOn('CopyObjectCommand', 'autumn/a.jpg', new Error('socket hang up'));
+
+  const renaming = service.renameAlbum({ from: 'fall', name: 'Autumn' });
+  await reached;
+  await assert.rejects(service.startOriginals(), (error) => refused(409, 'busy')(error) && /being renamed/.test(error.message));
+  release();
+  await assert.rejects(renaming, /stopped partway/);
+  await assert.rejects(service.startOriginals(), refused(409, 'renaming'));
+});
+
+// The rename is asked for after the originals, while those wait for the lock.
+test('a rename that begins just before originals are let through keeps them out', async (t) => {
+  const { service, upload, finished, s3, queue } = await setUp(t);
+  await upload(['fall/c.jpg']);
+
+  const [started, renamed] = await Promise.allSettled([
+    service.startOriginals(), service.renameAlbum({ from: 'fall', name: 'Autumn' }),
+  ]);
+
+  assert.ok(refused(409, 'busy')(started.reason));
+  assert.deepEqual(renamed.value, { slug: 'autumn' });
+  assert.deepEqual(queue.load().map(({ key }) => key), ['autumn/c.jpg']);
+  assert.equal((await finished(await service.startOriginals())).state, 'done');
+  assert.deepEqual([s3.objects.has('fall/c.jpg'), s3.objects.get('autumn/c.jpg')], [false, IMAGE]);
+});
+
+test('an album delete whose last step fails once is finished by trying again', async (t) => {
+  const { service, hooks, json, published, publishes } = await setUp(t, { objects: { ...FALL, 'favorites.json': '["fall/a.jpg"]' } });
+  const { reached, fail } = pause(hooks, 'PutObjectCommand', 'favorites.json');
+
+  const deleting = service.deleteAlbum('fall');
+  await reached;
+  fail(new Error('socket hang up'));
+
+  assert.deepEqual(await deleting, {});
+  await published();
+  assert.deepEqual([json('favorites.json'), json('exif-cache.json'), publishes.length], [[], {}, 1]);
+});
+
+test('an album whose delete keeps failing is published as gone, and can be deleted again', async (t) => {
+  const { service, s3, album, json, published, publishes } = await setUp(t, { objects: { ...FALL, 'favorites.json': '["fall/a.jpg"]' } });
+  s3.failOn('PutObjectCommand', 'favorites.json', new Error('socket hang up'));
+
+  await assert.rejects(service.deleteAlbum('fall'), (error) =>
+    refused(500, 'unfinished')(error) && /stopped partway: socket hang up/.test(error.message));
+  await published();
+  assert.equal(publishes.length, 1);
+  assert.equal(await album('fall'), undefined);
+  assert.deepEqual(json('favorites.json'), ['fall/a.jpg']);
+
+  s3.failOn('PutObjectCommand', 'favorites.json', null);
+  assert.deepEqual(await service.deleteAlbum('fall'), {});
+  assert.deepEqual([json('favorites.json'), json('exif-cache.json')], [[], {}]);
+});
+
+test('an album delete that is refused before it changes anything publishes nothing', async (t) => {
+  const { service, deps, s3, publishes } = await setUp(t);
+  const before = new Map(s3.objects);
+  const unlock = await deps.lockAlbums();
+  await assert.rejects(service.deleteAlbum('fall'), refused(409, 'busy'));
+  unlock();
+  assert.deepEqual([s3.objects, publishes.length], [before, 0]);
+});
+
 // ── photos ────────────────────────────────────────────────────────────────────
+
+test('a photo is not deleted while a terminal uploads originals, which would bring it back', async (t) => {
+  const { service, upload, queue, deps, s3, folders } = await setUp(t);
+  await upload(['fall/c.jpg']);
+  const before = new Map(s3.objects);
+  const unlock = await deps.lockOriginals();
+
+  await assert.rejects(service.deletePhoto('fall/c.jpg'), (error) =>
+    refused(409, 'busy')(error) && /^Originals are being uploaded.*in a terminal\. Try again when that is done\./.test(error.message));
+  assert.deepEqual(s3.objects, before);
+  assert.deepEqual([queue.load().length, folders().length], [1, 1]);
+
+  unlock();
+  await service.deletePhoto('fall/c.jpg');
+  assert.deepEqual([queue.load(), s3.objects.has('fall/.web/c.jpg')], [[], false]);
+  (await deps.lockOriginals())();
+});
+
+test('a photo delete keeps terminals from uploading originals until all of it is done', async (t) => {
+  const { service, hooks, deps } = await setUp(t);
+  const last = pause(hooks, 'PutObjectCommand', 'exif-cache.json');
+
+  const deleting = service.deletePhoto('fall/a.jpg');
+  await last.reached;
+  await assert.rejects(deps.lockOriginals(), { code: 'ELOCKED' });
+  last.release();
+
+  await deleting;
+  (await deps.lockOriginals())();
+});
+
+test('while this admin uploads originals, only photos in other albums can be deleted', async (t) => {
+  const { service, upload, hooks, finished, deps, s3 } = await setUp(t, { objects: { ...FALL, 'other/.web/a.jpg': 'web' } });
+  await upload(['fall/c.jpg']);
+  const originals = pause(hooks, 'PutObjectCommand', 'fall/c.jpg');
+  const job = await service.startOriginals();
+  await originals.reached;
+
+  assert.deepEqual(await service.deletePhoto('other/a.jpg'), {});
+  assert.equal(s3.objects.has('other/.web/a.jpg'), false);
+  await assert.rejects(service.deletePhoto('fall/a.jpg'), refused(409, 'busy'));
+  // The job still has it.
+  await assert.rejects(deps.lockOriginals(), { code: 'ELOCKED' });
+  originals.release();
+  assert.equal((await finished(job)).state, 'done');
+});
+
+test('a photo whose staged copy cannot be discarded is still said to be deleted', async (t) => {
+  const { service, stage, staging, s3, published, publishes } = await setUp(t);
+  await stage('fall/a.jpg', { replace: true });
+  staging.discard = () => { throw new Error('EPERM'); };
+
+  await assert.rejects(service.deletePhoto('fall/a.jpg'), (error) =>
+    /"a\.jpg" is deleted, but .*copy.*EPERM/.test(error.message) && !/recorded/.test(error.message));
+  await published();
+  assert.equal(publishes.length, 1);
+
+  s3.failOn('PutObjectCommand', 'exif-cache.json', new Error('socket hang up'));
+  s3.objects.set('exif-cache.json', Buffer.from('{"fall/a.jpg":{}}'));
+  await assert.rejects(service.deletePhoto('fall/a.jpg'), /is deleted, but .*socket hang up[\s\S]*EPERM/);
+});
 
 test('the last photo of an album can be deleted', async (t) => {
   const { service, s3, album, published, publishes } = await setUp(t);
@@ -1083,6 +1240,39 @@ test('an earlier publish that fails late does not hide a later one', async (t) =
   settle[1].resolve();
   await nextTurn();
   assert.equal((await service.status()).publish.state, 'idle');
+});
+
+test('changes may be unpublished while a publish runs, waits or has failed, and during a whole-album change', async (t) => {
+  const { publish, outcome } = failingPublish();
+  const { service, stage, hooks, finished, published } = await setUp(t, { publish });
+  assert.equal(await service.mayBeUnpublished(), false);
+
+  await service.publish();
+  assert.equal(await service.mayBeUnpublished(), true, 'running');
+  await published();
+  assert.equal(await service.mayBeUnpublished(), true, 'failed');
+  outcome.error = null;
+  await service.publish();
+  await published();
+  assert.equal(await service.mayBeUnpublished(), false);
+
+  const { id } = await stage('fall/c.jpg');
+  const photos = pause(hooks, 'PutObjectCommand', 'fall/.web/c.jpg');
+  const job = await service.startUpload({ album: 'fall', ids: [id] });
+  await photos.reached;
+  await service.setCover('fall/a.jpg');
+  assert.equal(await service.mayBeUnpublished(), true, 'waiting');
+  photos.release();
+  await finished(job);
+  await published();
+
+  const copy = pause(hooks, 'CopyObjectCommand', 'autumn/a.jpg');
+  const renaming = service.renameAlbum({ from: 'fall', name: 'Autumn' });
+  await copy.reached;
+  assert.equal((await service.status()).publish.state, 'idle');
+  assert.equal(await service.mayBeUnpublished(), true, 'renaming');
+  copy.release();
+  await renaming;
 });
 
 // ── damage and sign-in ────────────────────────────────────────────────────────

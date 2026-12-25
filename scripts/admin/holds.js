@@ -50,6 +50,7 @@ export const createHolds = () => {
         release();
       }
     },
+    isAnyWholeAlbumHeld: () => [...held].some(({ kind }) => kind === 'album'),
     isWholeAlbumHeld: (album) => [...held].some(({ kind, albums }) => kind === 'album' && albums.has(album)),
   };
 };

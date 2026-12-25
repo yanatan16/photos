@@ -142,7 +142,21 @@ export const createService = (deps) => {
     }
   };
 
-  const uploads = createUploads({ deps, holds, jobs, storesFor, assertNotRenaming, publishing, lockOriginals });
+  // For originals, whichever albums they are for: one sent to either name of an
+  // album that is half renamed could make the rename impossible to finish.
+  const assertNoRename = () => {
+    const unfinished = loadUnfinishedRename(recordPath);
+    if (!unfinished) return;
+    const { from, to } = unfinished;
+    if (holds.isWholeAlbumHeld(to)) {
+      refuse(409, `"${from}" is being renamed to "${to}". Upload the originals when that is done.`, 'busy');
+    }
+    refuse(409, `The rename of "${from}" to "${to}" is unfinished. Finish it first, then upload the originals.`, 'renaming');
+  };
+
+  const uploads = createUploads({
+    deps, holds, jobs, storesFor, assertNotRenaming, assertNoRename, publishing, lockOriginals,
+  });
 
   // ── state ───────────────────────────────────────────────────────────────────
 
@@ -285,6 +299,19 @@ export const createService = (deps) => {
     return holds.during({ kind: 'album', albums: [from, to] }, () => moveAlbum(createClient(), from, to));
   };
 
+  // Tried once more if it stops partway: once its files are gone the album is no
+  // longer listed, so there would be nothing left to click to finish it.
+  const deleteStored = async (run) => {
+    try {
+      return await run();
+    } catch (error) {
+      if (!error.stoppedPartway) throw error;
+      // The second try may be refused before it does anything, and then says nothing
+      // about what the first one left.
+      return run().catch((secondError) => { throw secondError.stoppedPartway ? secondError : error; });
+    }
+  };
+
   const deleteAlbum = async (slug) => {
     assertSlug(slug);
     return holds.during({ kind: 'album', albums: [slug] }, async () => {
@@ -299,17 +326,28 @@ export const createService = (deps) => {
 
       let cdnError;
       if (isStored) {
-        ({ cdnError } = await deleteStoredAlbum({
-          client,
-          bucketName,
-          slug,
-          queue,
-          stores,
-          clear,
-          recordPath,
-          lock: deps.lockAlbums,
-          originalsLock: lockOriginals,
-        }));
+        try {
+          ({ cdnError } = await deleteStored(() => deleteStoredAlbum({
+            client,
+            bucketName,
+            slug,
+            queue,
+            stores,
+            clear,
+            recordPath,
+            lock: deps.lockAlbums,
+            originalsLock: lockOriginals,
+          })));
+        } catch (error) {
+          if (!error.stoppedPartway) throw error;
+          // Some of its photos may be gone, which the live list must not still show.
+          publishing.soon();
+          const { message, status: httpStatus, code, command } = toAdminError(error);
+          throw new AdminError(message, {
+            // The page offers to finish it, even once the album is not listed.
+            status: httpStatus, code: code === 'sign-in' ? code : 'unfinished', command, cause: error,
+          });
+        }
         publishing.soon();
       }
 
@@ -374,10 +412,27 @@ export const createService = (deps) => {
     return { key };
   };
 
+  // An upload of originals in a terminal has read its queue already, so it would
+  // send a photo deleted meanwhile again. One in this process shares the lock, and
+  // `holds` keeps it apart.
+  const whileNoOriginalsUpload = async (work) => {
+    const release = await lockOriginals().catch((error) => {
+      throw error.code === 'ELOCKED'
+        ? new AdminError('Originals are being uploaded, or an album is being renamed or deleted, in a terminal. '
+          + `Try again when that is done.\n${error.message}`, { status: 409, code: 'busy', cause: error })
+        : error;
+    });
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  };
+
   const deletePhoto = async (key) => {
     assertPhotoKey(key);
     const album = albumSlugFromKey(key);
-    return holds.during({ kind: 'delete', albums: [album], keys: [key] }, async () => {
+    return holds.during({ kind: 'delete', albums: [album], keys: [key] }, () => whileNoOriginalsUpload(async () => {
       assertNotRenaming(album);
       let cdnError;
       const run = () => deleteStoredPhoto(key, {
@@ -404,15 +459,29 @@ export const createService = (deps) => {
       });
 
       publishing.soon();
-      uploads.discardWhere(upload => upload.key === key);
-      if (cleanupError) {
-        const { message, ...details } = toAdminError(cleanupError.filesDeleted ? cleanupError.cause : cleanupError);
-        throw new AdminError(`"${filenameFromKey(key)}" is deleted, but not everything recorded about it could be removed: ${message}`, {
-          ...details, cause: cleanupError,
+      let discardError;
+      try {
+        uploads.discardWhere(upload => upload.key === key);
+      } catch (error) {
+        discardError = error;
+      }
+
+      const problems = [
+        cleanupError && {
+          text: 'not everything recorded about it could be removed',
+          error: toAdminError(cleanupError.filesDeleted ? cleanupError.cause : cleanupError),
+        },
+        discardError && { text: 'a copy waiting on this Mac could not be discarded', error: toAdminError(discardError) },
+      ].filter(Boolean);
+      if (problems.length > 0) {
+        const { status: httpStatus, code, command } = problems[0].error;
+        const reasons = problems.map(({ text, error }) => `${text}: ${error.message}`).join('\nAlso, ');
+        throw new AdminError(`"${filenameFromKey(key)}" is deleted, but ${reasons}`, {
+          status: httpStatus, code, command, cause: cleanupError ?? discardError,
         });
       }
       return warningFrom(cdnError);
-    });
+    }));
   };
 
   const discardUploads = async (ids) => {
@@ -435,8 +504,12 @@ export const createService = (deps) => {
     return {};
   };
 
+  // Whether ending the program now could leave the live list without a change that
+  // was made. Reads nothing from disk, so nothing can keep it from answering.
+  const mayBeUnpublished = async () => publishing.state().state !== 'idle' || holds.isAnyWholeAlbumHeld();
+
   const methods = {
-    state, status, previewName, createAlbum, renameAlbum, finishRename, deleteAlbum,
+    state, status, mayBeUnpublished, previewName, createAlbum, renameAlbum, finishRename, deleteAlbum,
     stagePhoto, startUpload, startOriginals: uploads.startOriginals, discardUploads,
     setFavorite, setCover, deletePhoto, publish,
   };

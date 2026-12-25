@@ -47,8 +47,8 @@ const acquire = async (lock) => {
     return await lock();
   } catch (error) {
     if (error.code !== 'ELOCKED') throw error;
-    throw new Error('Another album is being renamed or deleted, or originals are being uploaded, so nothing was '
-      + `changed. Try again when that is done.\n${error.message}`, { cause: error });
+    throw new Error('Another album is being renamed or deleted, a photo is being deleted, or originals are being '
+      + `uploaded, so nothing was changed. Try again when that is done.\n${error.message}`, { cause: error });
   }
 };
 
@@ -409,7 +409,8 @@ export const hasAlbumReferences = async ({ slug, queue = createPendingQueue(), s
   return [...favorites, ...maps.flatMap(Object.keys)].some(inAlbum(slug));
 };
 
-// `cdnError` is set only when the CDN could not be cleared.
+// `cdnError` is set only when the CDN could not be cleared. An error has
+// `stoppedPartway` set if some of the album may be gone.
 export const deleteAlbum = ({ lock, originalsLock, ...options }) =>
   whileLocked({ lock, originalsLock }, () => deleteLocked(options));
 
@@ -464,6 +465,9 @@ const deleteLocked = async ({
     await dropMetadata(stores, slug);
     return { cdnError };
   } catch (error) {
-    throw new Error(`Deleting "${slug}" stopped partway: ${error.message}\nDelete it again to finish.`, { cause: error });
+    throw Object.assign(
+      new Error(`Deleting "${slug}" stopped partway: ${error.message}\nDelete it again to finish.`, { cause: error }),
+      { stoppedPartway: true },
+    );
   }
 };

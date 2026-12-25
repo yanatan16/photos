@@ -137,13 +137,23 @@ The site updates on the next page load. No deploy is involved.
 - **One at a time.** Only one admin can be open. `upload:originals` refuses to run
   while originals are already uploading (here or in the admin) or an album is
   being renamed or deleted. While the admin uploads originals, it refuses to
-  rename or delete only the albums in that upload. `s3 mv` and `s3 rm` of any
-  whole album are refused then, and while `upload:originals` runs in a terminal,
-  so is every whole-album rename or delete, in the admin too.
+  rename or delete only the albums in that upload, and to delete their photos.
+  `s3 mv` and `s3 rm` of any whole album are refused then. While
+  `upload:originals` runs in a terminal, so is every whole-album rename or delete,
+  in the admin too, except of an album that has never been uploaded. The admin
+  does not delete single photos then either.
+- **Not while adding photos.** Do not run `s3 mv` or `s3 rm` on an album while
+  photos are being added to it, in the admin or by `upload`. Nothing stops you, and
+  it can split the album: some photos under the old name, some under the new.
+- **Unfinished delete.** If an album is gone but the admin says that deleting it
+  did not finish, choose **Delete again** there, or run `npm run s3 -- rm <album>`.
+  A new album with the same name could otherwise pick up its old favorites and
+  cover.
 - **Unfinished rename.** Until it is finished, neither album name can be changed,
-  and `process` will not run. Finish it where it was started: **Finish rename** in
-  the admin, or the same `npm run s3 -- mv <old> <new>` again. A rename started in
-  the admin must be finished there.
+  no originals can be uploaded (of any album), and `process` will not run. Finish
+  it where it was started: **Finish rename** in the admin, or the same
+  `npm run s3 -- mv <old> <new>` again. A rename started in the admin must be
+  finished there.
 - **`s3 mv`** renames an album only to an unused name (it does not merge two), and
   does not move folders inside an album.
 

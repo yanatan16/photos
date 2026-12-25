@@ -117,7 +117,9 @@ const mainError = (errors) => errors.find(isSignInError) ?? errors.find(Boolean)
 
 // `lockOriginals` may be held by a whole-album action in this process too, whose
 // albums are kept apart from the job's by `holds`.
-export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming, publishing, lockOriginals }) => {
+export const createUploads = ({
+  deps, holds, jobs, storesFor, assertNotRenaming, assertNoRename, publishing, lockOriginals,
+}) => {
   const { createClient, bucketName, queue, staging, clear } = deps;
   // Trying again cannot help until the person has signed in.
   const retry = { ...deps.retry, shouldRetry: (error) => !isSignInError(error) };
@@ -338,6 +340,9 @@ export const createUploads = ({ deps, holds, jobs, storesFor, assertNotRenaming,
     try {
       ends.push(await lockOriginals().catch((error) => { throw error.code === 'ELOCKED' ? busy(error) : error; }));
 
+      // From here to the hold nothing waits, so no rename of these albums can begin
+      // in between: one in a terminal needs the lock, and one here needs the hold.
+      assertNoRename();
       const entries = queue.load();
       if (entries.length === 0) throw new AdminError('No originals are waiting.', { status: 400 });
 

@@ -273,6 +273,88 @@ test('a change to an album that is already being changed fails in words', async 
   await first;
 });
 
+test('a second album is not created while one is, in words about that', async () => {
+  const creating = deferred();
+  const { store } = await setUp({ createAlbum: () => creating.promise });
+  const first = store.createAlbum('Lake');
+  await assert.rejects(store.createAlbum('Lake'), /^Error: An album is already being created\. Try again when that is done\.$/);
+  creating.resolve({ slug: 'lake' });
+  await first;
+});
+
+// ── an album delete that was cut off ──────────────────────────────────────────
+
+const unfinished = () => Object.assign(new Error('Deleting "lake" stopped partway: socket hang up'), { code: 'unfinished' });
+
+test('a delete cut off once the album is gone leaves a notice, from which it can be finished', async () => {
+  const { store, api, server, count, now } = await setUp({ deleteAlbum: async () => { server.albums = []; throw unfinished(); } });
+  await assert.rejects(store.deleteAlbum('lake'), /stopped partway/);
+  await settle();
+
+  const [notice, ...others] = now().notices;
+  assert.deepEqual(others, []);
+  assert.equal(notice.unfinishedDelete, 'lake');
+  assert.match(notice.text, /socket hang up/);
+  await store.reload();
+  assert.equal(now().notices.length, 1);
+
+  await store.finishDelete(notice);
+  assert.equal(now().notices.length, 1, 'it failed again');
+
+  const deleted = [];
+  api.deleteAlbum = async (slug) => { deleted.push(slug); return {}; };
+  await store.finishDelete(now().notices[0]);
+  assert.deepEqual([deleted, now().notices], [['lake'], []]);
+  assert.equal(count('publish'), 0);
+});
+
+test('a delete cut off with the album still there is left to its dialog', async () => {
+  const { store, server, now } = await setUp({ deleteAlbum: async () => { throw unfinished(); } });
+  await assert.rejects(store.deleteAlbum('lake'), /stopped partway/);
+  await settle();
+  assert.deepEqual(now().notices, []);
+
+  // Gone since, in some other way.
+  server.albums = [];
+  await store.reload();
+  assert.deepEqual(now().notices, []);
+});
+
+test('a delete cut off by an expired sign-in is reported once the albums can be read', async () => {
+  const { store, api, server, now } = await setUp({ deleteAlbum: async () => { throw signedOut(); } });
+  const { state } = api;
+  api.state = async () => { throw signedOut(); };
+  await assert.rejects(store.deleteAlbum('lake'));
+  await settle();
+  assert.deepEqual(now().notices, []);
+
+  server.albums = [];
+  api.state = state;
+  await store.trySignIn();
+  assert.equal(now().notices[0].unfinishedDelete, 'lake');
+  assert.doesNotMatch(now().notices[0].text, /Sign in/);
+});
+
+test('a failed delete whose dialog was left is not reported twice', async () => {
+  const { store, server, now } = await setUp({ deleteAlbum: async () => { server.albums = []; throw unfinished(); } });
+  // As the dialog does when it is no longer shown.
+  await store.deleteAlbum('lake').catch(error => store.reportFailure('A change you left did not finish', error));
+  await settle();
+  assert.deepEqual(now().notices.map(({ unfinishedDelete }) => unfinishedDelete), ['lake']);
+});
+
+test('finishing a delete never removes a new album of the same name', async () => {
+  const { store, api, server, now } = await setUp({ deleteAlbum: async () => { server.albums = []; throw unfinished(); } });
+  await assert.rejects(store.deleteAlbum('lake'));
+  await settle();
+
+  server.albums = albumsWith();
+  api.deleteAlbum = assert.fail;
+  await store.finishDelete(now().notices[0]);
+  assert.equal(now().notices.length, 1);
+  assert.match(now().notices[0].text, /There is an album named Lake again, so nothing was deleted/);
+});
+
 test('a failed album read is tried again on the slow poll only', async () => {
   const { store, api, server, timer, now } = await setUp();
   const { state } = api;

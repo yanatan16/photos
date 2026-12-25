@@ -86,21 +86,34 @@ const Banners = ({ state, onFinishRename }) => {
   );
 };
 
-const Notice = ({ notice: { id, title, text, album, problems } }) => (
-  <Banner
-    title={album ? `${title} to ${nameOfSlug(album)}` : title}
-    action={<Button onClick={() => admin.dismiss(id)}>Dismiss</Button>}
-  >
-    {text && <ServerText>{text}</ServerText>}
-    {problems && <Problems problems={problems} />}
-  </Banner>
-);
+const Notice = ({ notice, busy }) => {
+  const { id, title, text, album, problems, unfinishedDelete } = notice;
+  const isDeleting = busy.has(`album:${unfinishedDelete}`);
+  return (
+    <Banner
+      title={album ? `${title} to ${nameOfSlug(album)}` : title}
+      action={(
+        <>
+          {unfinishedDelete && (
+            <Button kind="is-main" isBusy={isDeleting} onClick={() => admin.finishDelete(notice)}>
+              {isDeleting ? 'Deleting…' : 'Delete again'}
+            </Button>
+          )}
+          <Button onClick={() => admin.dismiss(id)}>Dismiss</Button>
+        </>
+      )}
+    >
+      {text && <ServerText>{text}</ServerText>}
+      {problems && <Problems problems={problems} />}
+    </Banner>
+  );
+};
 
 // Stays in view, as what went wrong may be far down a long album.
 const Notices = ({ state, onFinishRename }) => (
   <Cards className="is-sticky" aria-live="polite">
     <Banners state={state} onFinishRename={onFinishRename} />
-    {state.notices.map(notice => <Notice key={notice.id} notice={notice} />)}
+    {state.notices.map(notice => <Notice key={notice.id} notice={notice} busy={state.busy} />)}
   </Cards>
 );
 

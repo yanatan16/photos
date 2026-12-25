@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { uploadOriginals, replacedKeys } from './uploadOriginals.js';
 import { createPendingQueue } from './pendingOriginals.js';
@@ -156,6 +156,46 @@ test('a missing local file is dropped and reported', async (t) => {
   assert.deepEqual(results.map(result => result.item.key), ['italy/a.jpg']);
   assert.deepEqual(queue.load(), []);
   assert.deepEqual([...s3.objects.keys()], ['italy/a.jpg']);
+});
+
+test('a file that cannot be looked at stays queued and fails alone', async (t) => {
+  const { dir, s3, queue, file, options } = await setUp(t);
+  const unreadable = await queued(queue, 'italy/b.jpg', file('locked/b.jpg'));
+  await queued(queue, 'italy/a.jpg', file('Export/a.jpg'));
+  chmodSync(join(dir, 'locked'), 0);
+  const finished = [];
+
+  const { results, dropped } = await uploadOriginals({
+    ...options,
+    hooks: { onFinish: (item, { error } = {}) => finished.push([item.key, error?.cause.code]) },
+  }).finally(() => chmodSync(join(dir, 'locked'), 0o700));
+
+  assert.deepEqual(dropped, []);
+  assert.deepEqual(results.map(({ item, error }) => [item.key, error?.cause.code]), [['italy/b.jpg', 'EACCES'], ['italy/a.jpg', undefined]]);
+  assert.deepEqual(finished, [['italy/b.jpg', 'EACCES'], ['italy/a.jpg', undefined]]);
+  assert.deepEqual(queue.load(), [unreadable]);
+  assert.deepEqual([...s3.objects.keys()], ['italy/a.jpg']);
+});
+
+test('an upload is not confirmed when the size of the local file is unknown', async (t) => {
+  const { dir, s3, queue, file, removed, options } = await setUp(t);
+  const entry = await queued(queue, 'italy/a.jpg', file('staged/a.jpg'));
+
+  for (const spoil of [() => chmodSync(join(dir, 'staged'), 0), () => unlinkSync(entry.localPath)]) {
+    chmodSync(join(dir, 'staged'), 0o700);
+    const { results } = await uploadOriginals({
+      ...options,
+      client: { send: async (command) => {
+        const answer = await s3.client.send(command);
+        // Neither side says how many bytes it has.
+        return command.constructor.name === 'HeadObjectCommand' ? { ...answer, ContentLength: undefined } : answer;
+      } },
+      send: async () => { s3.objects.set('italy/a.jpg', Buffer.from('original')); spoil(); },
+    }).finally(() => chmodSync(join(dir, 'staged'), 0o700));
+    assert.ok(results[0].error);
+    assert.deepEqual(queue.load(), [entry]);
+  }
+  assert.deepEqual(removed, []);
 });
 
 test('only an original that overwrote one is cleared from the CDN', async (t) => {

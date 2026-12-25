@@ -72,6 +72,9 @@ export const startAdmin = async ({
     if (isClosing) return;
     isClosing = true;
     server?.close();
+    if (await service.mayBeUnpublished().catch(() => false)) {
+      log('\nYour last changes may not be live. Open the admin and choose Publish albums, or run `npm run publish`.');
+    }
     try {
       const { jobs } = await service.status();
       if (jobs.some(({ state }) => state === 'running')) {

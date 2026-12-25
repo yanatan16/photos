@@ -91,7 +91,16 @@ const EndedActions = ({ job, state, onDiscard }) => {
   const canRetry = job.kind === 'originals' && job.state === 'failed' && state.status.originals.count > 0;
   return (
     <div className="card-actions">
-      {canRetry && <Button kind="is-main" isBusy={state.busy.has('originals')} onClick={admin.startOriginals}>Retry</Button>}
+      {canRetry && (
+        <Button
+          kind="is-main"
+          isBusy={state.busy.has('originals')}
+          disabled={Boolean(state.status.unfinishedRename)}
+          onClick={admin.startOriginals}
+        >
+          Retry
+        </Button>
+      )}
       <Button onClick={() => admin.dismissJob(job.id)}>Dismiss</Button>
     </div>
   );

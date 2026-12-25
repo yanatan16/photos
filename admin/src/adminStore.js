@@ -1,4 +1,4 @@
-import { applyEdits } from './albums.js';
+import { applyEdits, nameOfSlug } from './albums.js';
 import { IDLE_POLL_MS, hasFinishedWork, pollDelay } from './status.js';
 import { sendBatch } from './uploadBatch.js';
 
@@ -16,7 +16,8 @@ const EMPTY = {
   drop: null,
   // Names already in the album: { album, names, answer }.
   question: null,
-  // Each stays until dismissed: { id, title, text, problems }.
+  // Each stays until dismissed: { id, title, text, problems }. One about an album
+  // delete that was cut off has the album in `unfinishedDelete`.
   notices: [],
   // Why the albums or the status could not be read.
   problem: null,
@@ -28,6 +29,9 @@ const EMPTY = {
   // Photo key → the job that last uploaded it.
   versions: {},
 };
+
+// The codes that a delete cut off partway can come with.
+const CUT_OFF = new Set(['unfinished', 'sign-in']);
 
 const HAS_BANNER = new Set(['stopped', 'sign-in']);
 
@@ -65,8 +69,11 @@ export const createAdminStore = ({
 
   // What has a banner of its own needs no notice for each action it stopped.
   const reportFailure = (title, error) => {
-    if (!HAS_BANNER.has(error.code)) notify({ title, text: error.message });
+    const isReported = snapshot.notices.some(notice => notice.error === error);
+    if (!HAS_BANNER.has(error.code) && !isReported) notify({ title, text: error.message, error });
   };
+
+  const dismiss = (id) => set({ notices: snapshot.notices.filter(notice => notice.id !== id) });
 
   // ── talking to the server ───────────────────────────────────────────────────
 
@@ -144,6 +151,29 @@ export const createAdminStore = ({
     }
   };
 
+  // ── album deletes that were cut off ─────────────────────────────────────────
+
+  // Album → { error, since }: a failed delete, and the last request before it. While
+  // the album is still listed, its dialog says what to do. That goes with the album.
+  const cutOff = new Map();
+
+  const cutOffText = ({ code, message }) => [
+    'It is no longer listed, but some of what was recorded about it, such as its favorites, may be left. '
+      + 'A new album with the same name could pick that up. Choose Delete again to remove it.',
+    code !== 'sign-in' && message,
+  ].filter(Boolean).join('\n');
+
+  const reportCutOff = (albums, order) => {
+    for (const [slug, { error, since }] of [...cutOff]) {
+      if (since >= order) continue;
+      cutOff.delete(slug);
+      if (albums.some(({ id }) => id === slug)) continue;
+      // A dialog that was left has reported it already, in fewer words.
+      set({ notices: snapshot.notices.filter(notice => notice.error !== error) });
+      notify({ title: `Deleting ${nameOfSlug(slug)} did not finish`, text: cutOffText(error), error, unfinishedDelete: slug });
+    }
+  };
+
   // ── the albums ──────────────────────────────────────────────────────────────
 
   let loading = null;
@@ -158,7 +188,10 @@ export const createAdminStore = ({
       const order = requests;
       try {
         const { albums, ...status } = await ask(api.state);
-        if (asked === wanted) set({ albums, problem: null, signIn: null });
+        if (asked === wanted) {
+          set({ albums, problem: null, signIn: null });
+          reportCutOff(albums, order);
+        }
         applyStatus(status, order);
       } catch (error) {
         noteProblem('state', error);
@@ -220,7 +253,11 @@ export const createAdminStore = ({
   // For dialogs, which show the failure themselves. The albums are read again after
   // one too, because part of the work may have been done.
   const wholeAlbum = async (name, request) => {
-    if (snapshot.busy.has(name)) throw new Error('A change to this album is already under way. Try again when it is done.');
+    if (snapshot.busy.has(name)) {
+      throw new Error(name === 'create'
+        ? 'An album is already being created. Try again when that is done.'
+        : 'A change to this album is already under way. Try again when it is done.');
+    }
     return once(name, async () => {
       try {
         const answer = await ask(request);
@@ -235,6 +272,37 @@ export const createAdminStore = ({
       }
     });
   };
+
+  const deleteAlbum = (slug) => wholeAlbum(`album:${slug}`, async () => {
+    try {
+      return await api.deleteAlbum(slug);
+    } catch (error) {
+      if (CUT_OFF.has(error.code)) cutOff.set(slug, { error, since: requests });
+      throw error;
+    }
+  });
+
+  // From the notice about it.
+  const finishDelete = ({ id, unfinishedDelete: slug }) => once(`album:${slug}`, async () => {
+    try {
+      // Nobody has been asked about deleting an album made since.
+      const { albums } = await ask(api.state);
+      if (albums.some(album => album.id === slug)) {
+        dismiss(id);
+        throw new Error(`There is an album named ${nameOfSlug(slug)} again, so nothing was deleted.`);
+      }
+      const answer = await ask(() => api.deleteAlbum(slug));
+      dismiss(id);
+      warn(answer);
+    } catch (error) {
+      if (error.code === 'unfinished') {
+        set({ notices: snapshot.notices.map(notice => (notice.id === id ? { ...notice, text: cutOffText(error) } : notice)) });
+      } else {
+        reportFailure(`${nameOfSlug(slug)} was not deleted again`, error);
+      }
+    }
+    refreshStatus();
+  });
 
   const askToReplace = (album) => (names) => new Promise((resolve) => {
     set({
@@ -323,7 +391,7 @@ export const createAdminStore = ({
     reload,
     refreshStatus,
     reportFailure,
-    dismiss: (id) => set({ notices: snapshot.notices.filter(notice => notice.id !== id) }),
+    dismiss,
     dismissJob: (id) => set({ dismissedJobs: new Set([...snapshot.dismissedJobs, id]) }),
 
     // Reading the albums needs the sign-in, so it shows whether there is one.
@@ -346,7 +414,8 @@ export const createAdminStore = ({
     previewName: (name) => ask(() => api.previewName(name)),
     createAlbum: (name) => wholeAlbum('create', () => api.createAlbum(name)),
     renameAlbum: (slug, name) => wholeAlbum(`album:${slug}`, () => api.renameAlbum(slug, name)),
-    deleteAlbum: (slug) => wholeAlbum(`album:${slug}`, () => api.deleteAlbum(slug)),
+    deleteAlbum,
+    finishDelete,
     finishRename: () => wholeAlbum('finish-rename', api.finishRename).catch((error) => {
       reportFailure('The rename is still not finished', error);
     }),
