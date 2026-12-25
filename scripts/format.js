@@ -1,3 +1,5 @@
+export const count = (number, noun) => `${number} ${noun}${number === 1 ? '' : 's'}`;
+
 export const formatBytes = (bytes) => {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;

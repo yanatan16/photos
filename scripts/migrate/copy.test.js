@@ -91,7 +91,7 @@ const run = async (source, dest, options = {}) => {
 
 const bodyOf = (bucket, key) => bucket.objects.get(key)?.body.toString();
 // What a "yes" to deleting them has to be informed by.
-const NOT_IN_R2 = /not in R2[\s\S]*deleted from R2[\s\S]*written to S3 from this branch[\s\S]*not saved anywhere else in the cloud/;
+const NOT_IN_R2 = /not in R2[\s\S]*newer side since the move finished on 2026-12-24[\s\S]*added to S3 since[\s\S]*not saved anywhere else in the cloud/;
 const count = (bucket, name) => bucket.commands.filter(c => c.name === name).length;
 
 test('copies every object with its content type and verifies', async () => {
@@ -253,7 +253,7 @@ test('refuses after cutover, with or without --prune, before calling either serv
       const source = fakeBucket({ 'italy/a.jpg': 'photo' });
       const dest = fakeBucket({ 'italy/new.jpg': 'x' });
 
-      await assert.rejects(run(source, dest, { publicUrl, prune }), /CloudFront address/);
+      await assert.rejects(run(source, dest, { publicUrl, prune }), /finished on 2026-12-24\. S3 is the newer side/);
       assert.deepEqual([...source.commands, ...dest.commands], []);
     }
   }

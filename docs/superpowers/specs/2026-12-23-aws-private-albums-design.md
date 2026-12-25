@@ -179,11 +179,15 @@ It can:
   clients called "Smith Family" can never share a gallery by accident.
 - Add photos by dropping or choosing files. Raw files are refused, and a file name
   already in the album asks before replacing.
+- Rename albums. Links to the old name stop working.
 - Set the cover and delete photos or whole albums, with confirmation.
 - Mark favorites, in public albums only.
 - For private albums, copy the link and issue a new password.
 - Switch an album between public and private.
 - Show progress, failures with retry, and originals still waiting.
+- **Publish albums**: rebuild the live album list by hand.
+
+There is no deploy button: deploys are only for code.
 
 **Uploads.** The laptop makes the thumbnail and web sizes and sends those first;
 originals wait for **Upload originals**, as today. Browsers do not reveal where a

@@ -50,3 +50,7 @@ export const logicalPhotoKeys = (keys) => new Set(
     return parent.startsWith('.') ? [] : [key];
   })
 );
+
+// CopySource is sent as a header, so it has to arrive URL-encoded.
+export const copySource = (bucketName, key) =>
+  `${bucketName}/${key.split('/').map(encodeURIComponent).join('/')}`;

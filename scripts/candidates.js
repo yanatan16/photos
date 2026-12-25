@@ -96,7 +96,7 @@ export const partitionCandidates = (entries) => {
 //
 // The original is "accounted for" if it is already sitting in S3 *or* it is
 // still in the local pending queue. Both derivatives land before the queue
-// write (see uploadPhoto in upload-photos.js), so a run interrupted between
+// write (see uploadPhoto in uploadPhotos.js), so a run interrupted between
 // the web upload landing and the queue write leaves both derivatives present
 // with the original in neither place — that must count as needing upload, or
 // the original is orphaned forever: the next run sees complete derivatives,

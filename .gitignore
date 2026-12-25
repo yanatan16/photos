@@ -31,9 +31,32 @@ dist-ssr
 src/data/photos.json
 public/albums.json
 .pending-originals.json
+.pending-originals.json.*.tmp
+
+# Names an album rename that has not finished
+.admin-rename.json*
+
+# Held while a whole album is being renamed or deleted
+.album-action.lock*
+
+# Originals dropped on the admin, and its record of them
+.staged-originals/
+.admin-state.json*
+
+# The admin page, built each time the admin opens
+.admin-dist/
+
+# Held while the admin is open
+.admin.lock*
 
 # CDK output
 infra/cdk.out
 
-# Held while the album list is being published
-.publish.lock
+# Held while the album list is being published, and while the stored JSON files
+# or the queue of originals are being edited
+.publish.lock*
+.edit.lock*
+.pending-originals.lock*
+
+# Held while originals are being uploaded
+.originals.lock*

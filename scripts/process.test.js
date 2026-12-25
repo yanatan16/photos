@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'fs';
+import { join } from 'path';
 import { Writable } from 'stream';
 import { processPhotos } from './process.js';
+import { createFakeS3 } from './testing/fakeS3.js';
+import { noLock, tempDir } from './testing/tempDir.js';
 
 const CACHE_KEY = 'exif-cache.json';
 
@@ -48,6 +52,7 @@ const setup = (t, bucket, { published = true, ...options } = {}) => {
   t.mock.method(console, 'log', (line) => lines.push(line));
   t.mock.method(console, 'error', (line) => lines.push(line));
 
+  const recordPath = join(tempDir(t), 'rename.json');
   const calls = { publishes: 0 };
   const run = () => processPhotos({
     client: bucket,
@@ -55,10 +60,21 @@ const setup = (t, bucket, { published = true, ...options } = {}) => {
     publish: async () => { calls.publishes += 1; return published; },
     stream: new Writable({ write: (chunk, encoding, done) => done() }),
     retry: { attempts: 2, baseDelayMs: 0 },
+    lock: noLock,
+    recordPath,
     ...options,
   });
-  return { run, calls, output: () => lines.join('\n') };
+  return { run, calls, recordPath, output: () => lines.join('\n') };
 };
+
+test('does nothing while an album rename is unfinished', async (t) => {
+  const client = { send: async () => assert.fail('no request expected') };
+  const { run, calls, recordPath } = setup(t, client);
+  writeFileSync(recordPath, '{"from":"italy","to":"rome"}');
+
+  await assert.rejects(run(), /"italy" to "rome".*Finish/s);
+  assert.equal(calls.publishes, 0);
+});
 
 test('publishes once every photo has its camera details', async (t) => {
   const bucket = fakeBucket({ photos: ['a.jpg', 'b.jpg'], cache: { 'italy/a.jpg': { camera: 'X' } } });
@@ -138,4 +154,79 @@ test('a failed publish is not reported as done', async (t) => {
 
   assert.equal(calls.publishes, 1);
   assert.doesNotMatch(output(), /All done/);
+});
+
+// Another program edits the cache while this run is reading photos.
+for (const force of [false, true]) {
+  test(`saving keeps what others wrote during the run (force: ${force})`, async (t) => {
+    const names = Array.from({ length: 12 }, (_, i) => `italy/${String(i).padStart(2, '0')}.jpg`);
+    const s3 = createFakeS3(Object.fromEntries(names.flatMap((key) => [
+      [key, 'photo'],
+      [key.replace('/', '/.thumbnails/'), 'photo'],
+      [key.replace('/', '/.web/'), 'photo'],
+    ]).concat([[CACHE_KEY, '{"japan/a.jpg":{"camera":"Before"}}']])));
+    const cache = () => JSON.parse(s3.objects.get(CACHE_KEY).toString());
+    const client = {
+      send: async (command) => {
+        // The last photo is read after the others' entries have been loaded.
+        if (command.input.Key === names.at(-1) && command.constructor.name === 'GetObjectCommand') {
+          s3.objects.set(CACHE_KEY, Buffer.from(JSON.stringify({
+            ...cache(), 'japan/a.jpg': { camera: 'During' }, 'japan/b.jpg': {},
+          })));
+        }
+        return s3.client.send(command);
+      },
+    };
+    const { run } = setup(t, client, { force, concurrency: 1 });
+
+    await run();
+
+    assert.deepEqual(cache(), {
+      'japan/a.jpg': { camera: 'During' },
+      'japan/b.jpg': {},
+      ...Object.fromEntries(names.map(key => [key, {}])),
+    });
+  });
+}
+
+// Twenty-five photos make two periodic saves before the final one. The first
+// `failures` writes of the cache fail; each save makes two attempts.
+const setupFailingSaves = (t, { count, failures }) => {
+  const names = Array.from({ length: count }, (_, i) => `italy/${String(i).padStart(2, '0')}.jpg`);
+  const s3 = createFakeS3(Object.fromEntries(names.flatMap((key) => [
+    [key, 'photo'],
+    [key.replace('/', '/.thumbnails/'), 'photo'],
+    [key.replace('/', '/.web/'), 'photo'],
+  ])));
+  let attempts = 0;
+  const client = {
+    send: async (command) => {
+      if (command.constructor.name === 'PutObjectCommand' && command.input.Key === CACHE_KEY) {
+        attempts += 1;
+        if (attempts <= failures) throw new Error('socket hang up');
+      }
+      return s3.client.send(command);
+    },
+  };
+  const warn = t.mock.method(console, 'warn', () => {});
+  return { ...setup(t, client, { concurrency: 1 }), s3, names, warn, attempts: () => attempts };
+};
+
+test('entries from a failed periodic save are saved at the end', async (t) => {
+  const { run, s3, names } = setupFailingSaves(t, { count: 12, failures: 2 });
+
+  await run();
+
+  assert.deepEqual(Object.keys(JSON.parse(s3.objects.get(CACHE_KEY).toString())).sort(), names);
+});
+
+test('after a periodic save fails, only the final save tries again, with one warning', async (t) => {
+  const { run, calls, warn, attempts } = setupFailingSaves(t, { count: 25, failures: Infinity });
+
+  await assert.rejects(run(), /socket hang up/);
+
+  assert.equal(attempts(), 4);
+  assert.equal(warn.mock.calls.length, 1);
+  assert.match(warn.mock.calls[0].arguments[0], /socket hang up/);
+  assert.equal(calls.publishes, 0);
 });

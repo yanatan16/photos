@@ -52,6 +52,11 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
     return promise;
   };
   const page = shared(get('/'));
+  const script = shared(page.then(({ body }) => {
+    const src = body.match(/<script[^>]*\ssrc="([^"]+)"/)?.[1];
+    expect(src, 'the home page references no script');
+    return get(src);
+  }));
   const list = shared(get('/data/photos.json'));
   const albums = shared(list.then(({ body }) => {
     const parsed = JSON.parse(body)?.albums;
@@ -66,9 +71,12 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
       expect(response.body.includes('<div id="root">'), 'the page has no <div id="root">');
     }),
     await check('app script', async () => {
-      const src = (await page).body.match(/<script[^>]*\ssrc="([^"]+)"/)?.[1];
-      expect(src, 'the home page references no script');
-      expectOk(await get(src));
+      expectOk(await script);
+    }),
+    // The admin changes the live site, so none of it belongs on the site. All of
+    // its requests go through code that carries this marker.
+    await check('no admin code', async () => {
+      expect(!(await script).body.includes('photos-admin'), 'the app script contains the admin marker, photos-admin');
     }),
     await check('photo list', async () => {
       expectOk(await list);

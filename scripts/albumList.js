@@ -1,20 +1,8 @@
 import { buildFavorites } from './favorites.js';
 import { photoLensFields } from './lensOverrides.js';
+import { displayName } from './albumNames.js';
 import { thumbnailKey, webKey, logicalPhotoKeys } from './keys.js';
 import { byDateAscending, byDateDescending } from './dates.js';
-
-const extractYearFromSlug = (slug) => {
-  const match = slug.match(/^(\d{4})-/);
-  return match ? match[1] : null;
-};
-
-const formatAlbumName = (folderName) => {
-  return folderName
-    .replace(/^\d{4}-/, '')
-    .split('-')
-    .map(word => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(' ');
-};
 
 const buildPhotoUrl = (publicUrl, key) => {
   return `${publicUrl}/${key}`;
@@ -38,8 +26,7 @@ export const parseObjects = (objects, publicUrl, exifCache, albumCovers, lensOve
     if (!albumMap.has(albumSlug)) {
       albumMap.set(albumSlug, {
         id: albumSlug,
-        name: formatAlbumName(albumSlug),
-        year: extractYearFromSlug(albumSlug),
+        ...displayName(albumSlug),
         photos: [],
       });
     }

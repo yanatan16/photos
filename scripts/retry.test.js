@@ -68,3 +68,14 @@ test('honours a custom attempt count', async () => {
 
   assert.equal(calls, 2);
 });
+
+test('an error that shouldRetry turns down is thrown at once', async () => {
+  let calls = 0;
+
+  await assert.rejects(withRetry(async () => {
+    calls += 1;
+    throw new Error('expired');
+  }, { baseDelayMs: 1, shouldRetry: (error) => error.message !== 'expired' }), /expired/);
+
+  assert.equal(calls, 1);
+});

@@ -5,7 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-npm run dev              # Local dev server (Vite). Its buttons edit the REAL bucket (below)
+npm run dev              # Local dev server (Vite), view-only
+npm run admin            # Admin on 127.0.0.1:5180. Edits the LIVE site (below)
+npm run admin:demo       # The same over made-up photos (port 5181). Safe
 npm test                 # Unit tests (node --test)
 npm test --prefix infra  # CDK tests (jest)
 npm run upload           # <album> <paths...> — files or folders; skips photos already in S3
@@ -21,11 +23,12 @@ npm run build            # Compile React app with Vite → dist/ (same as build:
 npm run preview          # Preview the production build locally
 ```
 
-`npm run migrate:copy` and `migrate:compare` copy the old Cloudflare R2 bucket to
-S3 and go away with R2. From the first copy until cutover, nothing here that
-writes to S3 may be run except `migrate:copy` and `publish` (README, "Copying the
-photos from R2"). `PHOTOS_PUBLIC_URL` is the CloudFront address until cutover, then
-`https://photos.joneisen.me`; every publish prints the host it used.
+The move from Cloudflare R2 and GitHub Pages finished on 2026-12-24, and
+`PHOTOS_PUBLIC_URL` is `https://photos.joneisen.me`; every publish prints the host
+it used. Do not use `migrate:copy`: S3 is now the newer side, and it refuses to run
+against that address. The old bucket and Pages site are kept until about
+2027-01-23 as a way back. Then `scripts/migrate/`, the `migrate:*` scripts and the
+`R2_*` settings and secrets go.
 
 Note it is `npm run publish`: bare `npm publish` is npm's registry command, not
 this script.
@@ -33,7 +36,7 @@ this script.
 ### Photos need no deploy
 
 Photos and the album list are live data in S3. `upload`, `process`, `favorite`,
-`set-cover`, `set-lens`, `s3 mv`/`rm` and the dev buttons publish the list
+`set-cover`, `set-lens`, `s3 mv`/`rm` and the admin publish the list
 themselves, then ask the blog to sync through `gh` (a failure only warns).
 `upload` does not publish if a photo failed or the album lacks EXIF, and
 `process` does not if any photo failed. GitHub Actions runs for code changes only.
@@ -63,12 +66,50 @@ cd infra && npx cdk diff PhotosSite --profile personal
 cd infra && npx cdk deploy PhotosSite --profile personal
 ```
 
-### `npm run dev` edits the real bucket
+### The admin edits the live site
 
-The dev server takes the album list from `PHOTOS_PUBLIC_URL` (it proxies
-`/data`). Its favorite, cover and delete buttons in the photo viewer
-(`scripts/devApiServer.js`) change the real S3 bucket and publish at once. There
-is no test copy: a delete there is a delete on the live site.
+`npm run admin` (`scripts/admin/`, page in `admin/`) changes the real bucket and
+publishes at once; there is no test copy, and agents must not run it.
+`npm run admin:demo` is safe: it never reads `.env` or reaches AWS, and has
+`POST /demo/fail-next-upload`, `/demo/expire-sign-in` and `/demo/sign-in`.
+`npm run dev` only reads: it proxies `/data` from `PHOTOS_PUBLIC_URL`.
+
+- Dropped files are copied to `.staged-originals/` (disk use) until S3 confirms the
+  original. Originals wait for **Upload originals** or `upload:originals`.
+- Records at the repo root (gitignored): `.pending-originals.json`,
+  `.admin-state.json`, `.admin-rename.json`. Locks: `.admin.lock` (one admin),
+  `.originals.lock`, `.album-action.lock`, `.publish.lock`, `.edit.lock`,
+  `.pending-originals.lock`. A dead holder's lock is normally taken over; otherwise
+  delete the file the error names (and its `.takeover`) once nothing is running.
+  Never delete a record to clear an error, and never delete `.staged-originals/`
+  by hand: it can hold the only copy of an original.
+- `upload:originals` refuses to run while originals are uploading anywhere, the
+  admin is deleting a photo, or a whole album is being renamed or deleted. While
+  it runs, the admin refuses to delete photos, and every whole-album rename or
+  delete is refused, except of an album that has never been uploaded. While the
+  admin uploads originals, `s3 mv`/`rm` of an album are refused, but the admin
+  refuses only the albums in its upload.
+- Never run `s3 mv`/`rm` on an album while photos are being added to it (admin or
+  `upload`): nothing prevents it, and it can split the album.
+- While a rename is unfinished, edits to both names, `process` and every upload
+  of originals (admin or `upload:originals`, any album) are refused.
+  Finish it in the admin if started there, else repeat the `s3 mv`.
+- `s3 mv` renames albums only to an unused name (no merging) and does not move
+  subfolders. Renaming breaks old links. Deleted files that were in S3 are
+  recoverable for 30 days, by hand; an original not uploaded yet is not, as
+  deleting or discarding removes the admin's copy.
+- To add a missing full-size file, drop it on the album and choose replace.
+
+### Code rules
+
+- A program that works on the live site imports `scripts/env.js` first. Shared
+  modules and the demo must not: that is what keeps the demo away from `.env`.
+- Tests use temp folders and injected fakes. Never run a failing test against live
+  defaults: if the code does not yet honour a `path`, client or lock the test
+  passes, add that first, or the test writes to the real file or bucket.
+- Admin code must not reach the public site. Every admin request carries the
+  marker `photos-admin` (`admin/src/api.js`); CI greps `dist/` for it and the
+  smoke test reads the live app script.
 
 ## Architecture
 
@@ -137,17 +178,18 @@ bucket names or distribution IDs in commits.
 
 Note: `url` points at the full-size original, which may not be uploaded yet —
 it is identity, not a fetched asset. The site renders `thumbnail` (600px) and
-`web` (2048px), both generated locally at upload time. `upload-photos.js` queues
-originals to a gitignored `.pending-originals.json`; `upload:originals` drains it.
+`web` (2048px), both generated locally at upload time. `uploadPhotos.js` (used by
+`upload` and the admin) queues originals to a gitignored `.pending-originals.json`;
+`upload:originals` or the admin drains it.
 
 ## EXIF
 
 `scripts/exif.js` holds `parseExif`; `exif-cache.json` in S3 is the cache that
 the album list is built from. Two writers fill it:
 
-- **`upload-photos.js`** parses the full original already in memory, then does
-  one read-merge-write at the end of the run. Concurrent per-photo writes of a
-  single JSON object would drop each other's entries.
+- **`uploadPhotos.js`** (`upload` and the admin) parses the full original already
+  in memory, then does one read-merge-write at the end of the run. Concurrent
+  per-photo writes of a single JSON object would drop each other's entries.
 - **`process.js`** backfills anything missing by range-reading the first 128KB
   from S3, preferring the original and falling back to the `.web/` derivative
   (which is why `makeWebSized` keeps metadata and `makeThumbnail` does not). If

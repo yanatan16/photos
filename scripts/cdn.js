@@ -23,9 +23,9 @@ export const invalidationPaths = (keys) => {
     (album !== null && paths.size > MAX_ALBUM_PATHS ? [`${toPath(album)}/*`] : [...paths]));
 };
 
-// Never throws: by the time the cache is cleared the change in the bucket is
-// done, and a stale copy is no reason to report that change as failed.
-export const clearCdn = async (keys, { client, distributionId = process.env.DISTRIBUTION_ID } = {}) => {
+// Throws, with the paths left uncleared on the error, so that each caller says
+// how in its own way: a command with warnCdnNotCleared.
+export const invalidateCdn = async (keys, { client, distributionId = process.env.DISTRIBUTION_ID } = {}) => {
   if (keys.length === 0) return;
   const paths = invalidationPaths(keys);
 
@@ -39,8 +39,12 @@ export const clearCdn = async (keys, { client, distributionId = process.env.DIST
       },
     }));
   } catch (error) {
-    console.warn(`\nWarning: the CDN cache was not cleared: ${error.message}`);
-    console.warn(`Old copies may be served until they expire. Paths:\n  ${paths.join('\n  ')}`);
-    process.exitCode = 1;
+    throw Object.assign(error, { paths });
   }
+};
+
+export const warnCdnNotCleared = ({ message, paths = [] }) => {
+  console.warn(`\nWarning: the CDN cache was not cleared: ${message}`);
+  console.warn(`Old copies may be served until they expire. Paths:\n  ${paths.join('\n  ')}`);
+  process.exitCode = 1;
 };

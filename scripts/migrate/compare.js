@@ -2,6 +2,7 @@
 //
 //   npm run migrate:compare
 
+import '../env.js';
 import { isDeepStrictEqual } from 'util';
 import { pathToFileURL } from 'url';
 import { createS3Client, getBucketName, getPublicUrl } from '../s3client.js';

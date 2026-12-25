@@ -27,6 +27,21 @@ jobs:
       - run: npm test
       - run: npm run build:site
 
+      # The admin changes the live site, so none of it belongs in the built one.
+      # Its page and its script both carry this marker. deploy.yml runs this job
+      # first, so a failure here stops the deploy.
+      - name: Check that no admin code is in the built site
+        run: |
+          # grep fails on a missing folder too, which would pass the check below.
+          if [ ! -f dist/index.html ]; then
+            echo "There is no built site to check: dist/index.html is missing." >&2
+            exit 1
+          fi
+          if grep -rq photos-admin dist; then
+            echo "Admin code reached the public site: dist/ contains the photos-admin marker." >&2
+            exit 1
+          fi
+
       - run: npm ci --prefix infra
       - run: npm test --prefix infra
 

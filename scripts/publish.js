@@ -1,3 +1,4 @@
+import './env.js';
 import { mkdirSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import { fileURLToPath } from 'url';

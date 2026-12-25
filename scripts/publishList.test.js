@@ -1,11 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
 import {
   createPublisher,
-  createFileLock,
   createS3Documents,
   loadAlbumList,
   publishAfterChange,
@@ -189,51 +185,6 @@ test('releases the lock when a publish fails', async () => {
   await assert.rejects(publish());
 
   assert.equal(released.length, 1);
-});
-
-// ── file lock ─────────────────────────────────────────────────────────────────
-
-const lockFile = (t) => {
-  const dir = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), '.lock-test-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return join(dir, '.publish.lock');
-};
-
-test('the lock file holds the process ID and is removed on release', async (t) => {
-  const path = lockFile(t);
-  const release = await createFileLock({ path })();
-
-  assert.equal(readFileSync(path, 'utf8'), String(process.pid));
-  release();
-  assert.equal(existsSync(path), false);
-});
-
-test('the lock waits for a live holder, then gives up', async (t) => {
-  const path = lockFile(t);
-  writeFileSync(path, '4242');
-  const lock = createFileLock({ path, timeoutMs: 20, pollMs: 5, isAlive: () => true });
-
-  await assert.rejects(lock(), /4242/);
-  assert.equal(readFileSync(path, 'utf8'), '4242');
-});
-
-test('the lock is acquired once a live holder lets go', async (t) => {
-  const path = lockFile(t);
-  writeFileSync(path, '4242');
-  setTimeout(() => rmSync(path), 15);
-
-  await createFileLock({ path, pollMs: 5, isAlive: () => true })();
-
-  assert.equal(readFileSync(path, 'utf8'), String(process.pid));
-});
-
-test('the lock is taken over from a process that is no longer running', async (t) => {
-  const path = lockFile(t);
-  writeFileSync(path, '4242');
-
-  await createFileLock({ path, timeoutMs: 20, isAlive: () => false })();
-
-  assert.equal(readFileSync(path, 'utf8'), String(process.pid));
 });
 
 // ── loadAlbumList ─────────────────────────────────────────────────────────────

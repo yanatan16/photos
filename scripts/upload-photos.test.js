@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseArgs, exifFromResults, publishSkipReason, publishIfComplete } from './upload-photos.js';
+import { parseArgs, publishIfComplete, reportUpload } from './upload-photos.js';
+import { createFakeS3 } from './testing/fakeS3.js';
 
 // ── parseArgs ─────────────────────────────────────────────────────────────────
 
@@ -71,42 +72,7 @@ test('parseArgs rejects a missing path list once --deploy is removed', () => {
   assert.throws(() => parseArgs(['--deploy', 'album']), /Usage:/);
 });
 
-// ── exifFromResults ───────────────────────────────────────────────────────────
-
-const uploaded = (key, exif) => ({ item: { key }, value: { key, exif } });
-const failed = (key) => ({ item: { key }, error: new Error('socket hang up') });
-
-test('exifFromResults keys each uploaded photo to its metadata', () => {
-  const results = [
-    uploaded('iceland-2026/a.jpg', { camera: 'FUJIFILM X-T5' }),
-    uploaded('iceland-2026/b.jpg', { camera: 'FUJIFILM X100V' }),
-  ];
-
-  assert.deepEqual(exifFromResults(results), {
-    'iceland-2026/a.jpg': { camera: 'FUJIFILM X-T5' },
-    'iceland-2026/b.jpg': { camera: 'FUJIFILM X100V' },
-  });
-});
-
-// A photo whose upload failed has nothing in S3 to describe. Caching its EXIF
-// would make process.js consider it done and never backfill the retry.
-test('exifFromResults drops photos that failed to upload', () => {
-  const results = [uploaded('a/one.jpg', { iso: 'ISO 400' }), failed('a/two.jpg')];
-
-  assert.deepEqual(exifFromResults(results), { 'a/one.jpg': { iso: 'ISO 400' } });
-});
-
-// An EXIF-less photo caches `{}` on purpose — it stops process.js range-fetching
-// a photo that has nothing to find, on every future run.
-test('exifFromResults keeps an empty result for a photo with no EXIF', () => {
-  assert.deepEqual(exifFromResults([uploaded('a/bare.jpg', {})]), { 'a/bare.jpg': {} });
-});
-
-test('exifFromResults returns nothing for an empty run', () => {
-  assert.deepEqual(exifFromResults([]), {});
-});
-
-// ── publishSkipReason ─────────────────────────────────────────────────────────
+// ── publishIfComplete ─────────────────────────────────────────────────────────
 
 // An album as the bucket lists it: derivatives only, originals still queued.
 const listed = (...names) => new Set(
@@ -114,61 +80,15 @@ const listed = (...names) => new Set(
 );
 const cached = (...names) => Object.fromEntries(names.map(name => [`italy/${name}`, { iso: 'ISO 400' }]));
 
-const reasonFor = (overrides) => publishSkipReason({
-  failureCount: 0,
-  exifSaved: true,
-  presentKeys: listed('a.jpg', 'b.jpg'),
-  exifCache: cached('a.jpg', 'b.jpg'),
-  ...overrides,
-});
-
-test('publishSkipReason clears an album whose photos all have camera details', () => {
-  assert.equal(reasonFor({}), null);
-});
-
-test('publishSkipReason counts an empty entry as camera details', () => {
-  assert.equal(reasonFor({ exifCache: { 'italy/a.jpg': {}, 'italy/b.jpg': {} } }), null);
-});
-
-// Without EXIF, the album list dates a photo from S3's LastModified, so the
-// album publishes mis-sorted and can take the wrong cover.
-test('publishSkipReason holds back an album with a photo lacking camera details', () => {
-  const reason = reasonFor({ exifCache: cached('a.jpg') });
-
-  assert.match(reason, /1 photo\(s\) in this album lack camera details/);
-  assert.match(reason, /npm run process/);
-});
-
-test('publishSkipReason holds back a run with failed photos', () => {
-  const reason = reasonFor({ failureCount: 2 });
-
-  assert.match(reason, /2 photo\(s\) failed/);
-  assert.match(reason, /Re-run the same command/);
-});
-
-test('publishSkipReason mentions failed photos and missing camera details together', () => {
-  const reason = reasonFor({ failureCount: 1, exifSaved: false, exifCache: {} });
-
-  assert.match(reason, /1 photo\(s\) failed/);
-  assert.match(reason, /2 photo\(s\) in this album lack camera details/);
-  assert.match(reason, /npm run process/);
-});
-
-// A re-upload leaves the old entry in place, so only the failed save shows that
-// it is out of date.
-test('publishSkipReason holds back a run whose EXIF save failed', () => {
-  assert.match(reasonFor({ exifSaved: false }), /EXIF was not cached/);
-});
-
-test('publishSkipReason holds back when the album could not be checked', () => {
-  const reason = publishSkipReason({ failureCount: 1, checkError: new Error('socket hang up') });
-
-  assert.match(reason, /1 photo\(s\) failed/);
-  assert.match(reason, /Could not check/);
-  assert.match(reason, /socket hang up/);
-});
-
-// ── publishIfComplete ─────────────────────────────────────────────────────────
+const bucketWith = async (presentKeys, loadCache) => {
+  const s3 = createFakeS3(Object.fromEntries([...presentKeys].map(key => [key, 'x'])));
+  try {
+    s3.objects.set('exif-cache.json', Buffer.from(JSON.stringify(await loadCache())));
+  } catch (error) {
+    s3.failOn('GetObjectCommand', 'exif-cache.json', error);
+  }
+  return s3;
+};
 
 const attempt = async (t, { presentKeys, loadCache, ...outcome }) => {
   const before = process.exitCode;
@@ -179,8 +99,9 @@ const attempt = async (t, { presentKeys, loadCache, ...outcome }) => {
   await publishIfComplete({
     failureCount: 0,
     ...outcome,
-    listKeys: async () => presentKeys,
-    loadCache,
+    client: (await bucketWith(presentKeys, loadCache)).client,
+    bucketName: 'bucket',
+    album: 'italy',
     publish: async () => { published = true; },
   });
 
@@ -238,4 +159,45 @@ test('publishIfComplete does not publish when the cache cannot be read', async (
   assert.equal(published, false);
   assert.equal(exitCode, 1);
   assert.match(message, /Could not check.*socket hang up/s);
+});
+
+// ── reportUpload ──────────────────────────────────────────────────────────────
+
+const failed = (key) => ({ item: { key }, error: new Error('socket hang up') });
+
+test('a damaged queue does not hide failures or stop the publish decision', async (t) => {
+  const before = process.exitCode;
+  t.after(() => { process.exitCode = before; });
+  t.mock.method(console, 'log', () => {});
+  const error = t.mock.method(console, 'error', () => {});
+  let decided = false;
+
+  await reportUpload({
+    failures: [failed('a/two.jpg')],
+    queue: { load: () => { throw new Error('the queue is damaged'); } },
+    publish: async () => { decided = true; },
+  });
+
+  assert.equal(decided, true);
+  assert.equal(process.exitCode, 1);
+  const printed = error.mock.calls.map(call => call.arguments[0]).join('\n');
+  assert.match(printed, /a\/two\.jpg: socket hang up[\s\S]*the queue is damaged/);
+  process.exitCode = before;
+});
+
+test('a damaged queue is still reported when the publish throws', async (t) => {
+  const before = process.exitCode;
+  t.after(() => { process.exitCode = before; });
+  t.mock.method(console, 'log', () => {});
+  const error = t.mock.method(console, 'error', () => {});
+
+  await assert.rejects(reportUpload({
+    failures: [],
+    queue: { load: () => { throw new Error('the queue is damaged'); } },
+    publish: async () => { throw new Error('publish broke'); },
+  }), /publish broke/);
+
+  assert.equal(process.exitCode, 1);
+  assert.match(error.mock.calls.map(call => call.arguments[0]).join('\n'), /the queue is damaged/);
+  process.exitCode = before;
 });

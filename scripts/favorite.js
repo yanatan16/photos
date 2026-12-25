@@ -1,5 +1,7 @@
-import { loadFavorites, saveFavorites } from './favoritesStore.js';
+import './env.js';
+import { updateFavorites } from './favoritesStore.js';
 import { toggleFavorite, favoriteKey } from './favorites.js';
+import { assertNotRenaming } from './albumActions.js';
 import { publishAfterChange } from './publishList.js';
 
 const run = async () => {
@@ -9,10 +11,15 @@ const run = async () => {
     throw new Error('Usage: npm run favorite -- <album-slug> <photo-filename>');
   }
 
-  const current = await loadFavorites();
+  assertNotRenaming(albumSlug);
+
   const key = favoriteKey(albumSlug, filename);
-  const { favorites, action } = toggleFavorite(current, key);
-  await saveFavorites(favorites);
+  let action;
+  await updateFavorites((current) => {
+    const toggled = toggleFavorite(current, key);
+    action = toggled.action;
+    return toggled.favorites;
+  });
 
   console.log(action === 'added'
     ? `Added ${key} to favorites`

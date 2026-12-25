@@ -32,7 +32,7 @@ const fakeFetch = (routes, requests = []) => async (url) => {
   return new Response(body, { status, headers: { 'content-type': type } });
 };
 
-const NAMES = ['home page', 'app script', 'photo list', 'album summary', 'album cover', 'private files'];
+const NAMES = ['home page', 'app script', 'no admin code', 'photo list', 'album summary', 'album cover', 'private files'];
 
 const failed = async (changes) => {
   const results = await runChecks(SITE, fakeFetch({ ...healthy(), ...changes }));
@@ -91,8 +91,22 @@ for (const [name, why, changes] of BROKEN) {
   });
 }
 
-test('a home page with no script fails the script check', async () => {
-  assert.deepEqual(await failed({ '/': { body: '<div id="root"></div>' } }), ['app script']);
+test('a home page with no script fails both checks of the script', async () => {
+  // With nothing to read, the site cannot be said to be free of admin code.
+  assert.deepEqual(await failed({ '/': { body: '<div id="root"></div>' } }), ['app script', 'no admin code']);
+});
+
+test('fails when the app script contains photos-admin', async () => {
+  const script = { body: 'fetch(a,{headers:{"X-Client":"photos-admin"}})', type: 'text/javascript' };
+
+  assert.deepEqual(await failed({ '/assets/index-abc.js': script }), ['no admin code']);
+});
+
+test('requests the app script once for both of its checks', async () => {
+  const requests = [];
+  await runChecks(SITE, fakeFetch(healthy(), requests));
+
+  assert.equal(requests.filter(url => url === `${SITE}/assets/index-abc.js`).length, 1);
 });
 
 const MALFORMED = [

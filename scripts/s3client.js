@@ -1,9 +1,9 @@
 import { S3Client } from '@aws-sdk/client-s3';
 import { CloudFrontClient } from '@aws-sdk/client-cloudfront';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
-import dotenv from 'dotenv';
 
-dotenv.config();
+// Settings come from the environment, which each command fills from .env itself
+// (env.js). They are read when they are needed, never on import.
 
 const DEFAULT_REGION = 'us-west-2';
 const SIGN_IN = 'aws sso login --profile personal';
@@ -14,6 +14,18 @@ const requireEnv = (name) => {
   const value = process.env[name];
   if (!value) throw new Error(`Missing ${name} in environment variables`);
   return value;
+};
+
+// ── ruling AWS out ────────────────────────────────────────────────────────────
+
+let refusal = null;
+
+// For a program that must never reach AWS, such as the admin's demo. It holds
+// until the program ends, whatever settings and sign-in this Mac has.
+export const forbidAws = (reason) => { refusal = reason; };
+
+const assertAwsAllowed = () => {
+  if (refusal) throw new Error(`Refusing to call AWS: ${refusal}`);
 };
 
 // ── account guard ─────────────────────────────────────────────────────────────
@@ -54,12 +66,22 @@ const lookupAccount = async () => {
 // is read after it has been loaded.
 let processGuard;
 
-// Middleware rather than a call in each script, so that no caller can skip it.
-const guarded = (client) => {
+const guard = async () => {
+  assertAwsAllowed();
   processGuard ??= createAccountGuard({ expected: process.env.AWS_ACCOUNT_ID, lookup: lookupAccount });
+  await processGuard();
+};
+
+// Throws unless signed in to the right account.
+export const checkSignIn = guard;
+
+// Middleware rather than a call in each script, so that no caller can skip it.
+const guarded = (createClient) => {
+  assertAwsAllowed();
+  const client = createClient();
   client.middlewareStack.add(
     (next) => async (args) => {
-      await processGuard();
+      await guard();
       return next(args);
     },
     { step: 'initialize', name: 'accountGuard' },
@@ -69,10 +91,10 @@ const guarded = (client) => {
 
 // ── clients and config ────────────────────────────────────────────────────────
 
-export const createS3Client = () => guarded(new S3Client({ region: region() }));
+export const createS3Client = () => guarded(() => new S3Client({ region: region() }));
 
 // CloudFront is a global service that is served from us-east-1.
-export const createCloudFrontClient = () => guarded(new CloudFrontClient({ region: 'us-east-1' }));
+export const createCloudFrontClient = () => guarded(() => new CloudFrontClient({ region: 'us-east-1' }));
 
 export const getBucketName = () => requireEnv('PHOTOS_BUCKET');
 
