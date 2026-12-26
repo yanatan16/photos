@@ -127,7 +127,8 @@ CloudFront distribution over two private S3 buckets (`infra/`):
 files beside the photos, builds the list with `scripts/albumList.js`, and writes
 `data/photos.json` and `albums.json`. Each top-level folder is an album;
 root-level and hidden files are ignored. Album names come from folder slugs
-(`2024-vacation-photos` → `Vacation Photos`, year `2024`).
+(`2024-vacation-photos` → `Vacation Photos`, year `2024`). Albums are sorted by
+their latest photo, newest first.
 
 **The app** fetches `/data/photos.json` when it opens (`src/data/loadPhotos.js`),
 showing a loading state and then a retry button on failure. Hash routes:
@@ -160,6 +161,7 @@ bucket names or distribution IDs in commits.
       "year": null,
       "cover": "https://...",
       "firstPhotoDate": "2026-01-01T12:00:00.000Z",
+      "lastPhotoDate": "2026-01-03T12:00:00.000Z",
       "cameras": ["..."],
       "lenses": ["..."],
       "photos": [{

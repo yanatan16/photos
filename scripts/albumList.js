@@ -64,8 +64,8 @@ export const parseObjects = (objects, publicUrl, exifCache, albumCovers, lensOve
   return Array.from(albumMap.values())
     .map(album => {
       // Chronological, so an album shot on two cameras reads as one timeline
-      // instead of one run per camera. album.photos[0] is the default cover
-      // and the album date, so both follow the earliest photo.
+      // instead of one run per camera. album.photos[0] is the default cover,
+      // so it follows the earliest photo. Albums sort by their latest one.
       const photos = [...album.photos].sort((a, b) => byDateAscending(a.date, b.date));
       const coverFilename = albumCovers[album.id];
       const coverPhoto = coverFilename
@@ -76,11 +76,12 @@ export const parseObjects = (objects, publicUrl, exifCache, albumCovers, lensOve
         photos,
         cover: coverPhoto?.thumbnail ?? null,
         firstPhotoDate: photos.length > 0 ? photos[0].date : null,
+        lastPhotoDate: photos.findLast(p => p.date)?.date ?? null,
         cameras: [...new Set(photos.map(p => p.camera).filter(Boolean))],
         lenses: [...new Set(photos.map(p => p.lens).filter(Boolean))],
       };
     })
-    .sort((a, b) => byDateDescending(a.firstPhotoDate, b.firstPhotoDate));
+    .sort((a, b) => byDateDescending(a.lastPhotoDate, b.lastPhotoDate));
 };
 
 // The blog (joneisen.me) renders its homepage album covers from this summary,

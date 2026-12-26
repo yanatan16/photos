@@ -83,7 +83,7 @@ test('parseObjects orders photos within an album by time, not by filename', () =
     album.photos.map(photo => photo.filename),
     ['IMG_0001.jpg', 'DSCF0001.jpg', 'IMG_0002.jpg']
   );
-  // The album date and default cover follow the earliest photo, not the
+  // The first date and default cover follow the earliest photo, not the
   // lexicographically first filename.
   assert.equal(album.firstPhotoDate, '2026-05-01T09:00:00.000Z');
   assert.equal(album.cover, `${PUBLIC}/2026-italy/IMG_0001.jpg`);
@@ -107,6 +107,20 @@ test('parseObjects sorts albums newest first and honours a configured cover', ()
 
   assert.deepEqual(albums.map(album => album.id), ['2026-italy', '2025-japan']);
   assert.equal(albums[1].cover, `${PUBLIC}/2025-japan/z.jpg`);
+});
+
+test('parseObjects sorts albums by their latest photo, not their earliest', () => {
+  const albums = parse([
+    object('fall/a.jpg', new Date('2026-09-01T00:00:00Z')),
+    object('fall/b.jpg', new Date('2026-12-01T00:00:00Z')),
+    object('fall/undated.jpg', null),
+    object('race/a.jpg', new Date('2026-10-01T00:00:00Z')),
+  ]);
+
+  assert.deepEqual(albums.map(album => album.id), ['fall', 'race']);
+  assert.equal(albums[0].firstPhotoDate, '2026-09-01T00:00:00.000Z');
+  // Undated photos sort last but must not hide the latest real date.
+  assert.equal(albums[0].lastPhotoDate, '2026-12-01T00:00:00.000Z');
 });
 
 test('albumSummary keeps only what the blog homepage renders', () => {
