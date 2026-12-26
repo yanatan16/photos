@@ -1,12 +1,6 @@
 import { Link } from 'react-router-dom';
+import { formatDateRange } from '../utils/dateRange';
 import './AlbumGrid.css';
-
-const formatDate = (isoDate) => {
-  if (!isoDate) return null;
-  return new Date(isoDate).toLocaleDateString('en-US', {
-    year: 'numeric', month: 'long', day: 'numeric',
-  });
-};
 
 const AlbumCard = ({ album }) => (
   <Link to={`/album/${album.id}`} className="album-card">
@@ -19,7 +13,7 @@ const AlbumCard = ({ album }) => (
         {album.name}
       </h2>
       {album.firstPhotoDate && (
-        <p className="album-date">{formatDate(album.firstPhotoDate)}</p>
+        <p className="album-date">{formatDateRange(album.firstPhotoDate, album.lastPhotoDate)}</p>
       )}
       <p className="album-count">{album.photos.length} photos</p>
     </div>
