@@ -4,12 +4,15 @@ import * as cloudfront from "aws-cdk-lib/aws-cloudfront"
 import * as origins from "aws-cdk-lib/aws-cloudfront-origins"
 import * as s3 from "aws-cdk-lib/aws-s3"
 import { Construct } from "constructs"
+import { ClientAlbums } from "./client-albums"
 
 const DOMAIN_NAME = "photos.joneisen.me"
 
 export interface SiteStackProps extends cdk.StackProps {
   /** Must be in us-east-1, as CloudFront requires. */
   readonly certificateArn: string
+  /** Checks the signed cookies that open private albums. */
+  readonly clientPublicKey: string
 }
 
 export class SiteStack extends cdk.Stack {
@@ -27,9 +30,9 @@ export class SiteStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     })
 
-    // Holds the photos themselves: outlives the stack, and keeps overwritten or
-    // deleted objects long enough to get them back.
-    const photosBucket = new s3.Bucket(this, "PhotosBucket", {
+    // For photos: outlives the stack, and keeps overwritten or deleted objects
+    // long enough to get them back.
+    const photoBucketProps: s3.BucketProps = {
       ...bucketDefaults,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       versioned: true,
@@ -39,7 +42,8 @@ export class SiteStack extends cdk.Stack {
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
       ],
-    })
+    }
+    const photosBucket = new s3.Bucket(this, "PhotosBucket", photoBucketProps)
 
     const behavior = (origin: cloudfront.IOrigin): cloudfront.BehaviorOptions => ({
       origin,
@@ -49,6 +53,12 @@ export class SiteStack extends cdk.Stack {
     })
     const site = behavior(origins.S3BucketOrigin.withOriginAccessControl(siteBucket))
     const photos = behavior(origins.S3BucketOrigin.withOriginAccessControl(photosBucket))
+    const clientAlbums = new ClientAlbums(this, "ClientAlbums", {
+      publicKey: props.clientPublicKey,
+      siteOrigin: `https://${DOMAIN_NAME}`,
+      bucketProps: photoBucketProps,
+      siteBehavior: site,
+    })
 
     const distribution = new cloudfront.Distribution(this, "Distribution", {
       domainNames: [DOMAIN_NAME],
@@ -62,9 +72,11 @@ export class SiteStack extends cdk.Stack {
       additionalBehaviors: {
         "/assets/*": site,
         "/albums.json": photos,
+        ...clientAlbums.behaviors,
         "/*/*": photos,
       },
     })
+    clientAlbums.allowReadsBy(distribution)
 
     new cdk.CfnOutput(this, "SiteBucketName", { value: siteBucket.bucketName })
     new cdk.CfnOutput(this, "PhotosBucketName", { value: photosBucket.bucketName })

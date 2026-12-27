@@ -1,30 +1,26 @@
-import * as cdk from "aws-cdk-lib"
-import { Match, Template } from "aws-cdk-lib/assertions"
-import { SiteStack } from "../lib/site-stack"
+import { Match } from "aws-cdk-lib/assertions"
+import {
+  behaviors,
+  bucketId,
+  buckets,
+  certificateArn,
+  distribution,
+  originOf,
+  template,
+} from "./synth-site"
 
-const certificateArn = "arn:aws:acm:us-east-1:111111111111:certificate/test"
-const template = Template.fromStack(
-  new SiteStack(new cdk.App(), "PhotosSite", {
-    env: { account: "111111111111", region: "us-west-2" },
-    certificateArn,
-  }),
-)
-
-const buckets = template.findResources("AWS::S3::Bucket")
-const bucketId = (prefix: string) => Object.keys(buckets).find((id) => id.startsWith(prefix))!
 const siteId = bucketId("SiteBucket")
 const photosId = bucketId("PhotosBucket")
+const privateId = bucketId("PrivateBucket")
 
-const distribution = Object.values(template.findResources("AWS::CloudFront::Distribution"))[0]
-  .Properties.DistributionConfig
-const behaviors: any[] = distribution.CacheBehaviors
+// What serves a behavior: a bucket's logical id, or "api".
+const servedBy = (behavior: any) => {
+  const { DomainName } = originOf(behavior)
+  return DomainName["Fn::GetAtt"]?.[0] ?? "api"
+}
 
-// The bucket an origin id points at, read from the origin's regional domain name.
-const originBucket = (originId: string) =>
-  distribution.Origins.find((o: any) => o.Id === originId).DomainName["Fn::GetAtt"][0]
-
-test("both buckets block all public access and require TLS", () => {
-  expect(Object.keys(buckets)).toHaveLength(2)
+test("all buckets block all public access and require TLS", () => {
+  expect(Object.keys(buckets)).toHaveLength(3)
   for (const bucket of Object.values(buckets)) {
     expect(bucket.Properties.PublicAccessBlockConfiguration).toEqual({
       BlockPublicAcls: true,
@@ -33,7 +29,7 @@ test("both buckets block all public access and require TLS", () => {
       RestrictPublicBuckets: true,
     })
   }
-  for (const id of [siteId, photosId]) {
+  for (const id of [siteId, photosId, privateId]) {
     template.hasResourceProperties("AWS::S3::BucketPolicy", {
       Bucket: { Ref: id },
       PolicyDocument: {
@@ -48,27 +44,36 @@ test("both buckets block all public access and require TLS", () => {
   }
 })
 
-test("photos bucket is retained, versioned, and expires old versions after 30 days", () => {
-  const photos = buckets[photosId]
-  expect(photos.DeletionPolicy).toBe("Retain")
-  expect(photos.UpdateReplacePolicy).toBe("Retain")
-  expect(photos.Properties.VersioningConfiguration).toEqual({ Status: "Enabled" })
-  expect(photos.Properties.LifecycleConfiguration.Rules).toContainEqual(
-    expect.objectContaining({
-      Status: "Enabled",
-      NoncurrentVersionExpiration: { NoncurrentDays: 30 },
-    }),
-  )
-  expect(buckets[siteId].DeletionPolicy).toBe("Delete")
+describe.each([
+  ["photos", photosId],
+  ["private", privateId],
+])("%s bucket", (_name, id) => {
+  const bucket = buckets[id]
+
+  test("is retained and versioned, and expires old versions after 30 days", () => {
+    expect(bucket.DeletionPolicy).toBe("Retain")
+    expect(bucket.UpdateReplacePolicy).toBe("Retain")
+    expect(bucket.Properties.VersioningConfiguration).toEqual({ Status: "Enabled" })
+    expect(bucket.Properties.LifecycleConfiguration.Rules).toContainEqual(
+      expect.objectContaining({
+        Status: "Enabled",
+        NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+      }),
+    )
+  })
+
+  test("aborts incomplete multipart uploads after 1 day", () => {
+    expect(bucket.Properties.LifecycleConfiguration.Rules).toContainEqual(
+      expect.objectContaining({
+        Status: "Enabled",
+        AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+      }),
+    )
+  })
 })
 
-test("photos bucket aborts incomplete multipart uploads after 1 day", () => {
-  expect(buckets[photosId].Properties.LifecycleConfiguration.Rules).toContainEqual(
-    expect.objectContaining({
-      Status: "Enabled",
-      AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
-    }),
-  )
+test("the site bucket goes when the stack does", () => {
+  expect(buckets[siteId].DeletionPolicy).toBe("Delete")
 })
 
 test("viewers are redirected to HTTPS on every behavior", () => {
@@ -83,19 +88,45 @@ test("distribution serves photos.joneisen.me with the given certificate", () => 
   expect(distribution.DefaultRootObject).toBe("index.html")
 })
 
-test("behaviors are, in order: /assets/* → site, /albums.json → photos, /*/* → photos, default → site", () => {
-  expect(behaviors.map((b) => b.PathPattern)).toEqual(["/assets/*", "/albums.json", "/*/*"])
-  expect(behaviors.map((b) => originBucket(b.TargetOriginId))).toEqual([siteId, photosId, photosId])
-  expect(originBucket(distribution.DefaultCacheBehavior.TargetOriginId)).toBe(siteId)
+test("behaviors are matched in this order, ending with the site", () => {
+  expect(behaviors.map((b) => [b.PathPattern, servedBy(b)])).toEqual([
+    ["/assets/*", siteId],
+    ["/albums.json", photosId],
+    ["/client/*", siteId],
+    ["/api/*", "api"],
+    ["/p/*/album.json", privateId],
+    ["/p/*", privateId],
+    ["/*/*", photosId],
+  ])
+  expect(servedBy(distribution.DefaultCacheBehavior)).toBe(siteId)
 })
 
-test("origins are reached through origin access control", () => {
-  template.resourceCountIs("AWS::CloudFront::OriginAccessControl", 2)
-  for (const origin of distribution.Origins) expect(origin.OriginAccessControlId).toBeDefined()
-})
-
-test("stack outputs name the buckets and distribution", () => {
-  for (const name of ["SiteBucketName", "PhotosBucketName", "DistributionId", "DistributionDomain"]) {
-    template.hasOutput(name, {})
+test("public behaviors cache and send the managed security headers, open to anyone", () => {
+  const isPublic = (b: any) => ["/assets/*", "/albums.json", "/*/*"].includes(b.PathPattern)
+  for (const behavior of [distribution.DefaultCacheBehavior, ...behaviors.filter(isPublic)]) {
+    const { PathPattern, TargetOriginId, ...settings } = behavior
+    expect(settings).toEqual({
+      CachePolicyId: "658327ea-f89d-4fab-a63d-7e88639e58f6", // CachingOptimized
+      ResponseHeadersPolicyId: "67f7725c-6f97-4210-82d7-5512b31e9d03", // SecurityHeadersPolicy
+      Compress: true,
+      ViewerProtocolPolicy: "redirect-to-https",
+    })
   }
+})
+
+test("bucket origins are reached through origin access control", () => {
+  template.resourceCountIs("AWS::CloudFront::OriginAccessControl", 3)
+  const bucketOrigins = distribution.Origins.filter((origin: any) => origin.S3OriginConfig)
+  expect(bucketOrigins).toHaveLength(3)
+  for (const origin of bucketOrigins) expect(origin.OriginAccessControlId).toBeDefined()
+})
+
+// `cdk deploy` prints the outputs in a public log.
+test("stack outputs name only the public buckets and the distribution", () => {
+  expect(Object.keys(template.findOutputs("*")).sort()).toEqual([
+    "DistributionDomain",
+    "DistributionId",
+    "PhotosBucketName",
+    "SiteBucketName",
+  ])
 })

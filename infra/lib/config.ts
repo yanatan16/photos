@@ -1,3 +1,5 @@
+import { readFileSync } from "fs"
+
 export interface Config {
   accountId: string
   certificateArn: string
@@ -16,5 +18,15 @@ export const readConfig = (env: NodeJS.ProcessEnv): Config => {
     accountId: required("AWS_ACCOUNT_ID"),
     certificateArn: required("CERTIFICATE_ARN"),
     alertEmail: env.ALERT_EMAIL || undefined,
+  }
+}
+
+/** The committed half of the key that signs the cookies for private albums. */
+export const readClientPublicKey = (path: string): string => {
+  try {
+    return readFileSync(path, "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    throw new Error("Run `npm run setup:client-key` and commit infra/client-signing-key.pub.pem")
   }
 }
