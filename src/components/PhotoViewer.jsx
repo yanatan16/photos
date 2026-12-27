@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import './PhotoViewer.css';
 import LicenseNotice from './LicenseNotice';
 import { wasShownToday, markShownToday } from '../utils/licenseNotice';
+import { startDownload } from '../utils/startDownload';
 
 const EXIF_FIELDS = [
   { key: 'camera', primary: true },
@@ -47,13 +48,6 @@ const CloseIcon = () => (
   </svg>
 );
 
-const startDownload = ({ url, filename }) => {
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-};
-
 const ExifStrip = ({ photo }) => {
   const fields = EXIF_FIELDS.filter(f => photo[f.key]);
   if (fields.length === 0) return null;
@@ -68,7 +62,8 @@ const ExifStrip = ({ photo }) => {
   );
 };
 
-const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
+// Client albums pass `onDownload`, which takes the place of the license notice.
+const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate, onDownload, onImageError }) => {
   const [noticeOpen, setNoticeOpen] = useState(false);
 
   const currentPhoto = photos[currentIndex];
@@ -108,7 +103,14 @@ const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
 
   if (!currentPhoto) return null;
 
+  const imageUrl = currentPhoto.web || currentPhoto.url;
+
   const handleDownloadClick = (e) => {
+    if (onDownload) {
+      e.preventDefault();
+      onDownload(currentPhoto);
+      return;
+    }
     if (wasShownToday(window.localStorage)) return;
     e.preventDefault();
     setNoticeOpen(true);
@@ -144,8 +146,9 @@ const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
 
         <div className="viewer-image-container">
           <img
-            src={currentPhoto.web || currentPhoto.url}
+            src={imageUrl}
             alt={currentPhoto.filename}
+            onError={() => onImageError?.(imageUrl)}
             className="viewer-image"
           />
           <div className="viewer-info">
@@ -153,15 +156,20 @@ const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate }) => {
             <span className="viewer-counter">
               {currentIndex + 1} / {photos.length}
             </span>
-            <a
-              href={currentPhoto.url}
-              download={currentPhoto.filename}
-              onClick={handleDownloadClick}
-              className="viewer-download"
-              aria-label="Download original"
-            >
-              ↓
-            </a>
+            {/* Null only in client albums. Public photos have no fullSize at all. */}
+            {currentPhoto.fullSize === null ? (
+              <span className="viewer-pending">Full size coming soon</span>
+            ) : (
+              <a
+                href={currentPhoto.url}
+                download={currentPhoto.filename}
+                onClick={handleDownloadClick}
+                className="viewer-download"
+                aria-label="Download original"
+              >
+                ↓
+              </a>
+            )}
           </div>
           <ExifStrip photo={currentPhoto} />
         </div>

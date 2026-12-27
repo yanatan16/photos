@@ -21,6 +21,7 @@ export default defineConfig(({ mode }) => {
       assetsDir: 'assets',
       sourcemap: false,
       rollupOptions: {
+        input: ['index.html', 'client.html'],
         output: {
           manualChunks: undefined,
         },
