@@ -208,6 +208,24 @@ for (const [name, working] of [['loadAccess', ACCESS], ['loadPrivateKey', privat
   });
 }
 
+test('a stored key that cannot sign is asked for again', async (t) => {
+  captureErrors(t);
+  const keys = ['not a key', privateKey];
+  const unlock = setUp({ loadPrivateKey: async () => keys.shift() });
+
+  assert.deepEqual(await unlock(event({ id: ID, password: PASSWORD })), UNAVAILABLE);
+  assert.equal((await unlock(event({ id: ID, password: PASSWORD }))).statusCode, 204);
+});
+
+test('an access file with no password in it is not a wrong password', async (t) => {
+  const logged = captureErrors(t);
+  const { password, ...damaged } = ACCESS;
+  const unlock = setUp({ loadAccess: async () => damaged });
+
+  assert.deepEqual(await unlock(event({ id: ID, password: PASSWORD })), UNAVAILABLE);
+  assert.deepEqual(logged(), [['Unlock failed:', 'TypeError']]);
+});
+
 // ── S3 and SSM ────────────────────────────────────────────────────────────────
 
 const fakeClient = (reply) => {

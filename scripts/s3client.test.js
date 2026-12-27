@@ -93,6 +93,18 @@ test('every client runs the guard before every command', async () => {
   );
 });
 
+// The stack is in us-west-2 whatever the setting says, and reads its key there.
+test('the SSM client ignores AWS_REGION', async (t) => {
+  const { AWS_REGION } = process.env;
+  t.after(() => {
+    if (AWS_REGION === undefined) delete process.env.AWS_REGION;
+    else process.env.AWS_REGION = AWS_REGION;
+  });
+  process.env.AWS_REGION = 'eu-west-1';
+
+  assert.equal(await createSsmClient().config.region(), 'us-west-2');
+});
+
 test('getBucketName reads PHOTOS_BUCKET and refuses when unset', () => {
   process.env.PHOTOS_BUCKET = 'bucket';
   assert.equal(getBucketName(), 'bucket');

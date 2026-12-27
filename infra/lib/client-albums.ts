@@ -35,6 +35,8 @@ export class ClientAlbums extends Construct {
     super(scope, id)
 
     this.bucket = new s3.Bucket(this, "PrivateBucket", props.bucketProps)
+    // CloudFront does not let a public key's content change in place, so a new
+    // signing key needs a new construct id here. With the same id the deploy fails.
     const publicKey = new cloudfront.PublicKey(this, "PublicKey", { encodedKey: props.publicKey })
     const unlock = this.createUnlock(publicKey, props.siteOrigin)
     this.createZip()

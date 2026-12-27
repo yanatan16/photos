@@ -37,7 +37,7 @@ const readAttempt = ({ body, isBase64Encoded }) => {
 export const createUnlock = ({ loadAccess, loadPrivateKey, keyPairId, siteOrigin, now = Date.now }) => {
   let privateKey;
 
-  const signCookies = (id) => {
+  const signCookies = (id, key) => {
     // A custom policy, because the simpler kind cannot cover a whole folder.
     const policy = JSON.stringify({
       Statement: [{
@@ -45,7 +45,7 @@ export const createUnlock = ({ loadAccess, loadPrivateKey, keyPairId, siteOrigin
         Condition: { DateLessThan: { 'AWS:EpochTime': Math.floor(now() / 1000) + ACCESS_SECONDS } },
       }],
     });
-    const cookies = getSignedCookies({ keyPairId, privateKey, policy });
+    const cookies = getSignedCookies({ keyPairId, privateKey: key, policy });
 
     // The path lets one browser hold several unlocked albums.
     return Object.entries(cookies).map(([name, value]) =>
@@ -61,9 +61,11 @@ export const createUnlock = ({ loadAccess, loadPrivateKey, keyPairId, siteOrigin
       const matches = await verifyPassword(attempt.password, access ? access.password : DUMMY_PASSWORD);
       if (!access || !matches) return wrong();
 
-      // Kept only once it has loaded, so a failure is not reused.
-      privateKey ??= await loadPrivateKey();
-      return { statusCode: 204, headers: { 'cache-control': 'no-store' }, cookies: signCookies(attempt.id) };
+      const key = privateKey ?? await loadPrivateKey();
+      const cookies = signCookies(attempt.id, key);
+      // Kept only once it has signed, so that a bad stored value is asked for again.
+      privateKey = key;
+      return { statusCode: 204, headers: { 'cache-control': 'no-store' }, cookies };
     } catch (error) {
       // The name only: messages can carry the album id.
       console.error('Unlock failed:', error.name);
