@@ -18,6 +18,9 @@ const SAVE_ATTEMPTS = 5;
 const MIN_PART_SIZE = 16 * 1024 * 1024;
 // S3 takes 10,000 parts at most, and a zip is a little larger than its photos.
 const TARGET_PARTS = 9000;
+// The same for every entry of every run, so that two runs for the same photos,
+// which share an address, give identical bytes.
+const ENTRY_MTIME = new Date('2000-01-01T00:00:00.000Z');
 
 const namedError = (name) => Object.assign(new Error(name), { name });
 
@@ -26,7 +29,7 @@ const logError = (what, error) => console.error(`${what}:`, error.name);
 
 const isReady = (zip, fingerprint) => zip?.state === 'ready' && zip.fingerprint === fingerprint;
 
-const uploadZip = async ({ store, id, photos, key, filename, mtime, availableMs }) => {
+const uploadZip = async ({ store, id, photos, key, filename, availableMs }) => {
   const zip = new yazl.ZipFile();
   const stopping = new AbortController();
   const { signal } = stopping;
@@ -60,7 +63,7 @@ const uploadZip = async ({ store, id, photos, key, filename, mtime, availableMs 
       // Lazily, so that no connection to S3 sits idle until its turn comes.
       zip.addReadStreamLazy(
         photo.filename,
-        { compress: false, size: photo.fullSize, mtime },
+        { compress: false, size: photo.fullSize, mtime: ENTRY_MTIME },
         (callback) => openOriginal(photo, callback),
       );
     }
@@ -102,13 +105,33 @@ export const createZipBuilder = ({ store, now = Date.now }) => {
     }
   };
 
-  // What it leaves behind is removed after the album's next zip.
-  const tidy = async (findKeys) => {
+  // Neither may fail the build. What is left behind is removed after the album's
+  // next zip.
+  const listZips = async (id) => {
     try {
-      for (const key of await findKeys()) await store.remove(key);
+      return await store.listZips(id);
+    } catch (error) {
+      logError('Zip tidying failed', error);
+      return [];
+    }
+  };
+
+  const removeZips = async (keys) => {
+    try {
+      for (const key of keys) await store.remove(key);
     } catch (error) {
       logError('Zip tidying failed', error);
     }
+  };
+
+  // Records how the build ended, and removes the other zips if the album has a
+  // ready one afterwards. They are listed first, so that a zip which another run
+  // adds once this one is recorded is not among them.
+  const finish = async (id, zip) => {
+    const keys = await listZips(id);
+    const current = await record(id, zip);
+    if (current?.state === 'ready') await removeZips(keys.filter((key) => `/${key}` !== current.url));
+    return current;
   };
 
   return async ({ id, fingerprint }, { getRemainingTimeInMillis }) => {
@@ -117,9 +140,9 @@ export const createZipBuilder = ({ store, now = Date.now }) => {
       return { state: 'failed' };
     }
 
-    const startedAt = new Date(now());
-    const unfinished = { state: 'failed', fingerprint, startedAt: startedAt.toISOString(), url: null, size: null };
-    let key;
+    const failed = {
+      state: 'failed', fingerprint, startedAt: new Date(now()).toISOString(), url: null, size: null,
+    };
 
     try {
       const loaded = await loadMatching(id, fingerprint);
@@ -128,34 +151,30 @@ export const createZipBuilder = ({ store, now = Date.now }) => {
       if (isReady(album.zip, fingerprint)) return { state: 'ready' };
 
       const slug = slugFromName(album.name) || 'photos';
-      key = zipKey(id, fingerprint, slug);
+      const key = zipKey(id, fingerprint, slug);
       const size = await uploadZip({
         store,
         id,
         photos: album.photos,
         key,
         filename: `${slug}.zip`,
-        mtime: startedAt,
         availableMs: getRemainingTimeInMillis() - RESERVED_MS,
       });
 
-      const current = await record(id, { ...unfinished, state: 'ready', url: `/${key}`, size });
-      if (!current) {
-        await tidy(() => [key]);
-        return { state: 'skipped' };
-      }
-      await tidy(async () => (await store.listZips(id)).filter((other) => `/${other}` !== current.url));
-      return { state: 'ready' };
+      if (await finish(id, { ...failed, state: 'ready', url: `/${key}`, size })) return { state: 'ready' };
+      await removeZips([key]);
+      return { state: 'skipped' };
     } catch (error) {
       logError('Zip failed', error);
     }
 
+    // This run's own zip is never removed here, even if it was stored: another run
+    // for the same photos may have just recorded one at the same address. If none
+    // did, nothing links to it, and the album's next build removes it.
     try {
-      const current = await record(id, unfinished);
+      const current = await finish(id, failed);
       if (current?.state === 'ready') return { state: 'ready' };
-      if (key) await tidy(() => [key]);
     } catch (error) {
-      // The zip stays if there is one: the album may already offer it.
       logError('Zip failure not recorded', error);
     }
     return { state: 'failed' };
@@ -196,8 +215,8 @@ export const createStore = ({ s3, bucket }) => ({
 
   putZip: async (key, stream, { filename, totalBytes, signal }) => {
     // Upload's own way to abort returns while requests are still under way, and
-    // one of them could complete the zip after it was removed. This way it waits
-    // for them to end, and then deletes the parts.
+    // one of them could store a part after the others were deleted. This way it
+    // waits for them to end, and then deletes the parts.
     const client = {
       config: s3.config,
       send: (command) => s3.send(

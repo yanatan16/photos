@@ -45,7 +45,7 @@ const conflict = () => Object.assign(new Error('changed'), { code: 'ECONFLICT' }
 const namedError = (name) => Object.assign(new Error(`secret detail about ${ID}`), { name });
 
 // Every call is recorded, and `overrides` replace any of the store's functions.
-const setUp = ({ album = ALBUM, zips = {}, overrides = {} } = {}) => {
+const setUp = ({ album = ALBUM, zips = {}, overrides = {}, now = NOW } = {}) => {
   const calls = [];
   const state = { album: structuredClone(album), version: 1, zips: new Map(Object.entries(zips)) };
   const edit = (changes) => {
@@ -80,7 +80,7 @@ const setUp = ({ album = ALBUM, zips = {}, overrides = {} } = {}) => {
     return call(...args);
   }]));
 
-  const build = createZipBuilder({ store: recording, now: () => NOW });
+  const build = createZipBuilder({ store: recording, now: () => now });
   return {
     build: (request = REQUEST, remaining = 900_000) => build(request, { getRemainingTimeInMillis: () => remaining }),
     calls,
@@ -128,6 +128,18 @@ test('the zip holds every original, uncompressed, and the album offers it', asyn
       size: body.length,
     },
   });
+});
+
+// Both have the same address, so a download that is under way or resumed must not
+// notice that another run has replaced the zip.
+test('two runs for the same photos give identical bytes', async () => {
+  const first = setUp();
+  const second = setUp({ now: NOW + 24 * 60 * 60 * 1000 });
+
+  await first.build();
+  await second.build();
+
+  assert.deepEqual(first.state.zips.get(ZIP_KEY), second.state.zips.get(ZIP_KEY));
 });
 
 test('the store is told the download\'s name and the size of the originals', async () => {
@@ -189,6 +201,21 @@ test('the album\'s older zips are removed once the new one is offered', async ()
   assert.deepEqual(await build(), { state: 'ready' });
   assert.deepEqual(removed, older);
   assert.deepEqual([...state.zips.keys()], [ZIP_KEY]);
+});
+
+test('a newer zip that appears while the new one is recorded is not removed', async () => {
+  const newer = zipKey(ID, 'b'.repeat(64), 'smith-family');
+  const { build, state, store } = setUp({
+    overrides: {
+      saveAlbum: async (...args) => {
+        await store.saveAlbum(...args);
+        state.zips.set(newer, Buffer.from('newer'));
+      },
+    },
+  });
+
+  assert.deepEqual(await build(), { state: 'ready' });
+  assert.deepEqual([...state.zips.keys()], [ZIP_KEY, newer]);
 });
 
 for (const name of ['listZips', 'remove']) {
@@ -318,6 +345,7 @@ test('conflicts that never stop fail the build', async (t) => {
 test('a save that worked but reported an error still counts', async (t) => {
   captureErrors(t);
   const { build, state, store } = setUp({
+    zips: { [zipKey(ID, 'a'.repeat(64), 'old')]: Buffer.from('old') },
     overrides: {
       saveAlbum: async (...args) => {
         await store.saveAlbum(...args);
@@ -364,6 +392,28 @@ for (const [problem, [openOriginal, errorName]] of Object.entries(UNREADABLE)) {
     assert.deepEqual(logged(), [['Zip failed:', errorName]]);
   });
 }
+
+test('a failed run leaves the zip that another run for the same photos has recorded', async (t) => {
+  captureErrors(t);
+  let opened = 0;
+  const { build, state, store } = setUp({
+    overrides: {
+      openOriginal: async (...args) => {
+        opened += 1;
+        if (opened === 1) throw namedError('ECONNRESET');
+        return store.openOriginal(...args);
+      },
+      saveAlbum: async (id, album, etag) => {
+        await store.saveAlbum(id, album, etag);
+        if (album.zip.state === 'failed') assert.deepEqual(await build(), { state: 'ready' });
+      },
+    },
+  });
+
+  assert.deepEqual(await build(), { state: 'failed' });
+  assert.equal(state.album.zip.state, 'ready');
+  assert.deepEqual([...state.zips.keys()], [ZIP_KEY]);
+});
 
 test('a failure is not recorded over photos that have changed', async (t) => {
   captureErrors(t);
@@ -600,6 +650,48 @@ test('a broken stream fails putZip and ends the upload in S3', { timeout: 5000 }
 
   await assert.rejects(upload(store, stream), { name: 'ECONNRESET' });
   assert.equal(sent.at(-1)[0], 'AbortMultipartUploadCommand');
+});
+
+test('an original that breaks partway through a multipart upload leaves no zip', { timeout: 5000 }, async (t) => {
+  captureErrors(t);
+  const photos = [{ ...PHOTOS[0], fullSize: 40 * MIB }];
+  const zip = { ...ALBUM.zip, fingerprint: zipFingerprint(photos) };
+  let album = { ...ALBUM, photos, zip };
+  let partSent;
+  const firstPart = new Promise((resolve) => { partSent = resolve; });
+  const { sent, store } = fakeS3((name, { Key, Body }) => {
+    if (name === 'GetObjectCommand' && Key === albumJsonKey(ID)) {
+      return { Body: { transformToString: async () => JSON.stringify(album) }, ETag: '"tag"' };
+    }
+    if (name === 'GetObjectCommand') {
+      return {
+        Body: Readable.from((async function* () {
+          yield Buffer.alloc(20 * MIB);
+          await firstPart;
+          throw namedError('ECONNRESET');
+        }()), { objectMode: false }),
+      };
+    }
+    if (name === 'UploadPartCommand') partSent();
+    if (name === 'PutObjectCommand' && Key === albumJsonKey(ID)) album = JSON.parse(Body);
+    return uploadReply(name);
+  });
+  const build = createZipBuilder({ store, now: () => NOW });
+
+  assert.deepEqual(
+    await build({ id: ID, fingerprint: zip.fingerprint }, { getRemainingTimeInMillis: () => 900_000 }),
+    { state: 'failed' },
+  );
+
+  const names = sent.map(([name]) => name);
+  assert.ok(names.includes('UploadPartCommand'));
+  assert.equal(sent.find(([name]) => name === 'AbortMultipartUploadCommand')?.[1].UploadId, 'upload');
+  assert.equal(names.includes('CompleteMultipartUploadCommand'), false);
+  assert.deepEqual(
+    sent.filter(([name]) => name === 'PutObjectCommand').map(([, { Key }]) => Key),
+    [albumJsonKey(ID)],
+  );
+  assert.deepEqual(album.zip, { ...FAILED, fingerprint: zip.fingerprint });
 });
 
 test('listZips reads every page and leaves out everything but zips', async () => {
