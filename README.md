@@ -15,9 +15,12 @@ served from AWS.
 ## Architecture
 
 - **Frontend:** Vite + React + React Router (hash routes)
-- **Storage:** two private S3 buckets, one for the built site and one for photos
+- **Storage:** three S3 buckets, none open to the public: the built site, the
+  photos, and private client albums
 - **Delivery:** CloudFront, on `photos.joneisen.me`
 - **Album list:** built on the laptop and written to S3; the app fetches it when it opens
+- **Private albums:** a client page (`/client/<id>`), signed cookies, and two
+  Lambdas that check passwords and build zips
 - **Admin:** `npm run admin`, a page served to this laptop only (`admin/`, `scripts/admin/`)
 - **Infrastructure:** CDK (TypeScript) in `infra/`
 - **CI/CD:** GitHub Actions, signing in to AWS through OIDC, for code changes only
@@ -132,6 +135,39 @@ npm run upload:originals                          # full size, on fast wifi
 
 The site updates on the next page load. No deploy is involved.
 
+## Private client albums
+
+**These cannot be created yet:** the admin does not support them. What is in place
+is the AWS side and the page that clients will open.
+
+Each album has its own link, `https://photos.joneisen.me/client/<id>`, and a
+password. The right password sets a cookie that opens that album for 7 days. A new
+password does not cut off someone already in: their cookie works until it runs out.
+
+The files are in a bucket of their own. Its name is not a stack output, because
+the deploy logs are public. To look it up:
+
+```bash
+aws cloudformation list-stack-resources --stack-name PhotosSite \
+  --profile personal --region us-west-2 --output text \
+  --query "StackResourceSummaries[?starts_with(LogicalResourceId, 'ClientAlbumsPrivateBucket') && ResourceType=='AWS::S3::Bucket'].PhysicalResourceId"
+```
+
+### The signing key
+
+The cookies are signed with a key that is made once, before the first deploy that
+includes private albums:
+
+```bash
+aws sso login --profile personal
+npm run setup:client-key
+```
+
+It keeps the private half in AWS (SSM) and writes the public half to
+`infra/client-signing-key.pub.pem`. **Commit that file:** without it CI fails and
+nothing deploys. Running the command again is safe: it keeps the key there is and
+writes the same file.
+
 ## When something is interrupted or refused
 
 - **One at a time.** Only one admin can be open. `upload:originals` refuses to run
@@ -190,10 +226,11 @@ one.
 | `npm run set-lens -- <album> <file> "<lens>"` | Correct the lens (omit it to clear) |
 | `npm run s3 -- ls \| mv \| rm` | List, rename or delete in the photos bucket |
 | `npm run process` | Fill in missing small sizes and camera details |
+| `npm run setup:client-key` | Make the signing key for private albums, once |
 | `npm run copy-images -- <event>` | Copy RAW files from a camera card to `~/Photograph` |
 | `npm run build:photos` | Write the album list to `src/data/photos.json`, without publishing |
 | `npm run dev` | Local dev server for the public app (view-only) |
-| `npm test` | Unit tests. `npm test --prefix infra` for CDK |
+| `npm test` | Unit tests. `npm test --prefix infra` for CDK and the Lambdas |
 | `npm run build` | Build the site into `dist/` |
 | `npm run preview` | Preview the production build |
 
@@ -231,11 +268,14 @@ node scripts/smoke-test.js https://<distribution domain>
 3. Request a certificate for `photos.joneisen.me` in ACM in **us-east-1**, and
    add its validation record in DNS. Wait until it is issued.
 4. Set `AWS_ACCOUNT_ID`, `CERTIFICATE_ARN` and `ALERT_EMAIL` in `.env`
-5. `npx cdk deploy PhotosAccount PhotosSite --profile personal`. `PhotosAccount`
-   holds the GitHub roles and a $10 monthly budget alert; CI never deploys it.
-6. Put the `PhotosSite` outputs into `.env`: `PHOTOS_BUCKET` and
+5. In the project folder: `npm run setup:client-key`, then commit
+   `infra/client-signing-key.pub.pem` (see "The signing key")
+6. In `infra/`: `npx cdk deploy PhotosAccount PhotosSite --profile personal`.
+   `PhotosAccount` holds the GitHub roles and a $10 monthly budget alert; CI never
+   deploys it.
+7. Put the `PhotosSite` outputs into `.env`: `PHOTOS_BUCKET` and
    `DISTRIBUTION_ID`. Set `PHOTOS_PUBLIC_URL` to `https://photos.joneisen.me`
-7. In GitHub (Settings → Secrets and variables → Actions), add:
+8. In GitHub (Settings → Secrets and variables → Actions), add:
 
    | Kind | Name | Value |
    |------|------|-------|
@@ -246,7 +286,7 @@ node scripts/smoke-test.js https://<distribution domain>
    | Variable | `SITE_URL` | `https://` + the `DistributionDomain` output |
 
    The first two are secrets because the repository's Actions logs are public.
-8. Point `photos.joneisen.me` at the `DistributionDomain` output (DNS only, not
+9. Point `photos.joneisen.me` at the `DistributionDomain` output (DNS only, not
    proxied). Upload photos, or restore them to the bucket and run
    `npm run publish`. The deploy's smoke test fails until the site has an album.
 
@@ -265,11 +305,14 @@ scripts and the `R2_*` settings and secrets go.
 ├── .github/workflows/   # ci.yml (tests), deploy.yml
 ├── admin/               # the admin page (never part of the public build)
 ├── infra/               # CDK app: PhotosAccount and PhotosSite
+│   └── lambda/          # private albums: password check and zip builder
 ├── scripts/             # upload, publish and maintenance commands, and their tests
 │   ├── admin/           # the admin's server and demo
 │   ├── publish-site.sh  # upload the built site
 │   └── smoke-test.js    # check a deployed site
 ├── src/                 # the React app
+│   └── client/          # the page for private albums
+├── index.html, client.html   # the two pages of the build
 └── vite.config.js
 ```
 
