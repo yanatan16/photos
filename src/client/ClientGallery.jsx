@@ -1,26 +1,38 @@
 import { useState } from 'react';
 import PhotoGrid from '../components/PhotoGrid';
 import '../components/PhotoGallery.css';
+import { addressByUrl } from '../utils/photoAddress';
 import { startDownload } from '../utils/startDownload';
-import { createRecheck, formatSize, readyZip } from './clientAlbum';
+import {
+  createRecheck, downloadablePhoto, fileAfterRecheck, formatSize, readyZip,
+} from './clientAlbum';
 import './client.css';
 
 const ClientGallery = ({ album, reload }) => {
   const [recheck] = useState(() => createRecheck(reload));
+  const [preparing, setPreparing] = useState(false);
+  const [zipWithdrawn, setZipWithdrawn] = useState(false);
   const zip = readyZip(album);
   const count = album.photos.length;
 
   const downloadPhoto = async (photo) => {
-    const { status } = await recheck.now();
-    if (status !== 'locked') startDownload(photo);
+    if (preparing) return;
+    setPreparing(true);
+    const result = await recheck.now();
+    const file = fileAfterRecheck(result, photo, latest => downloadablePhoto(latest, photo.url));
+    if (file) startDownload(file);
+    setPreparing(false);
   };
 
   const downloadAll = async (e) => {
     e.preventDefault();
-    const { status, album: latest = album } = await recheck.now();
-    // The zip may have been replaced since this page opened.
-    const latestZip = readyZip(latest);
-    if (status !== 'locked' && latestZip) startDownload(latestZip);
+    if (preparing) return;
+    setPreparing(true);
+    const result = await recheck.now();
+    const file = fileAfterRecheck(result, zip, readyZip);
+    if (file) startDownload(file);
+    setZipWithdrawn(!file);
+    setPreparing(false);
   };
 
   return (
@@ -31,14 +43,22 @@ const ClientGallery = ({ album, reload }) => {
           <p className="gallery-count">{count} {count === 1 ? 'photo' : 'photos'}</p>
           {zip && (
             <a href={zip.url} download={zip.filename} onClick={downloadAll} className="download-all">
-              Download all {formatSize(zip.size)}
+              {preparing ? 'Preparing…' : `Download all ${formatSize(zip.size)}`}
             </a>
           )}
         </div>
+        {zipWithdrawn && !zip && (
+          <p className="download-message" role="alert">
+            The photos have changed, so the full download is being prepared again.
+            Try again in a few minutes.
+          </p>
+        )}
       </header>
       <PhotoGrid
         photos={album.photos}
+        photoAddress={addressByUrl}
         onDownload={downloadPhoto}
+        preparingDownload={preparing}
         onImageError={recheck.afterImageError}
       />
     </main>

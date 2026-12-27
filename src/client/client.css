@@ -103,3 +103,8 @@
 .password-submit[aria-disabled='true'] {
   opacity: 0.6;
 }
+
+.download-message {
+  margin-top: 0.75rem;
+  color: #ffb4a8;
+}

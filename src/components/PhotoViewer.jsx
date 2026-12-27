@@ -63,7 +63,9 @@ const ExifStrip = ({ photo }) => {
 };
 
 // Client albums pass `onDownload`, which takes the place of the license notice.
-const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate, onDownload, onImageError }) => {
+const PhotoViewer = ({
+  photos, currentIndex, onClose, onNavigate, onDownload, preparingDownload = false, onImageError,
+}) => {
   const [noticeOpen, setNoticeOpen] = useState(false);
 
   const currentPhoto = photos[currentIndex];
@@ -165,9 +167,9 @@ const PhotoViewer = ({ photos, currentIndex, onClose, onNavigate, onDownload, on
                 download={currentPhoto.filename}
                 onClick={handleDownloadClick}
                 className="viewer-download"
-                aria-label="Download original"
+                aria-label={preparingDownload ? 'Preparing download' : 'Download original'}
               >
-                ↓
+                {preparingDownload ? 'Preparing…' : '↓'}
               </a>
             )}
           </div>

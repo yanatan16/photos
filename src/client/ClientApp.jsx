@@ -1,21 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { HashRouter } from 'react-router-dom';
 import LoadStatus from '../components/LoadStatus';
 import ClientGallery from './ClientGallery';
 import PasswordForm from './PasswordForm';
-import { loadAlbum, openAlbum } from './clientAlbum';
+import { fetchWithin, loadAlbum, openAlbum } from './clientAlbum';
 
 const LOADING = { status: 'loading' };
 
-// A download waits for this check, so a stalled one has to give up.
-const RECHECK_TIMEOUT_MS = 5000;
-
-const fetchWithTimeout = (url, options) =>
-  fetch(url, { ...options, signal: AbortSignal.timeout(RECHECK_TIMEOUT_MS) });
+// A download waits for this check, and browsers may block one that starts more
+// than about five seconds after the click.
+const RECHECK_TIMEOUT_MS = 2500;
+const UNLOCK_TIMEOUT_MS = 20_000;
 
 const ClientApp = ({ id }) => {
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState(LOADING);
+  const scrollWhenLocked = useRef(null);
 
   useEffect(() => {
     // A slow answer to an abandoned request must not replace the current one.
@@ -38,20 +38,32 @@ const ClientApp = ({ id }) => {
     document.title = albumName ?? 'Private album';
   }, [albumName]);
 
+  // The password form is one screen tall, so showing it scrolls to the top.
+  useLayoutEffect(() => {
+    if (state.status !== 'ready' || scrollWhenLocked.current === null) return;
+    window.scrollTo(0, scrollWhenLocked.current);
+    scrollWhenLocked.current = null;
+  }, [state.status]);
+
   const retry = () => {
     setState(LOADING);
     setAttempt(n => n + 1);
   };
 
   const submitPassword = async (password) => {
-    const result = await openAlbum(id, password);
+    const result = await openAlbum(id, password, fetchWithin(UNLOCK_TIMEOUT_MS));
     if (result.status === 'ready') setState(result);
     return result.status;
   };
 
   const reload = async () => {
-    const result = await loadAlbum(id, fetchWithTimeout);
-    setState(result.status === 'locked' ? { status: 'locked', wasOpen: true } : result);
+    const result = await loadAlbum(id, fetchWithin(RECHECK_TIMEOUT_MS));
+    if (result.status === 'locked') {
+      scrollWhenLocked.current = window.scrollY;
+      setState({ status: 'locked', wasOpen: true });
+    } else {
+      setState(result);
+    }
     return result;
   };
 

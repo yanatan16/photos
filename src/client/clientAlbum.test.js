@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  albumIdFromPath, createRecheck, formatSize, loadAlbum, openAlbum, readyZip, unlock,
+  albumIdFromPath, createRecheck, downloadablePhoto, fetchWithin, fileAfterRecheck, formatSize,
+  loadAlbum, openAlbum, readyZip, unlock,
 } from './clientAlbum.js';
 
 const ID = 'AbCdEfGhIjKlMnOpQrSt_-';
@@ -142,9 +143,9 @@ test('recheck loads once for everything that asks at the same time', async () =>
 
   const answers = [recheck.now(), recheck.afterImageError('a.jpg'), recheck.afterImageError('b.jpg')];
   assert.equal(loads.length, 1);
-  loads[0].resolve({ status: 'locked' });
+  loads[0].resolve({ status: 'ready', album });
   await Promise.all(answers);
-  assert.deepEqual(await answers[0], { status: 'locked' });
+  assert.deepEqual(await answers[0], { status: 'ready', album });
 
   recheck.now();
   assert.equal(loads.length, 2);
@@ -170,4 +171,60 @@ test('recheck reports a failed load as unknown, and can ask again', async () => 
 
   assert.deepEqual(await recheck.now(), { status: 'unknown' });
   assert.deepEqual(await recheck.now(), { status: 'locked' });
+});
+
+test('recheck stops asking once the album is locked', async () => {
+  let loads = 0;
+  const recheck = createRecheck(async () => {
+    loads += 1;
+    return { status: 'locked' };
+  });
+
+  await recheck.afterImageError('a.jpg');
+  // Images already on their way go on failing after the password form is up.
+  await recheck.afterImageError('b.jpg');
+  assert.deepEqual(await recheck.now(), { status: 'locked' });
+  assert.equal(loads, 1);
+});
+
+test('downloadablePhoto finds the photo only while its full size is there', () => {
+  const [ready, pending] = [{ url: '/a.jpg', fullSize: 5 }, { url: '/b.jpg', fullSize: null }];
+  const photos = [ready, pending];
+  assert.equal(downloadablePhoto({ photos }, '/a.jpg'), ready);
+  assert.equal(downloadablePhoto({ photos }, '/b.jpg'), null);
+  assert.equal(downloadablePhoto({ photos }, '/gone.jpg'), null);
+});
+
+test('fileAfterRecheck takes the file from the refreshed album', () => {
+  const shown = { url: '/old.zip' };
+  const latest = { url: '/new.zip' };
+  const ready = { status: 'ready', album };
+  assert.equal(fileAfterRecheck(ready, shown, found => (found === album ? latest : null)), latest);
+  assert.equal(fileAfterRecheck(ready, shown, () => null), null);
+});
+
+test('fileAfterRecheck keeps the file on the page when the check failed, but not when locked', () => {
+  const shown = { url: '/old.zip' };
+  const find = () => assert.fail('there is no album to look in');
+  assert.equal(fileAfterRecheck({ status: 'unknown' }, shown, find), shown);
+  assert.equal(fileAfterRecheck({ status: 'locked' }, shown, find), null);
+});
+
+test('fetchWithin passes requests on, and gives them one time limit between them', async () => {
+  const signals = [];
+  const stalled = (url, { method, signal }) => new Promise((resolve, reject) => {
+    assert.deepEqual([url, method], ['/x', 'POST']);
+    signals.push(signal);
+    // Also keeps the process alive: the limit's own timer does not.
+    const alive = setTimeout(() => reject(new Error('never aborted')), 5000);
+    signal.addEventListener('abort', () => {
+      clearTimeout(alive);
+      reject(signal.reason);
+    });
+  });
+
+  const fetchImpl = fetchWithin(20, stalled);
+  const requests = [fetchImpl('/x', { method: 'POST' }), fetchImpl('/x', { method: 'POST' })];
+  for (const request of requests) await assert.rejects(request, { name: 'TimeoutError' });
+  assert.equal(signals[0], signals[1]);
 });

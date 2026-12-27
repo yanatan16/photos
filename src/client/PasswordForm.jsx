@@ -14,7 +14,8 @@ const PasswordForm = ({ wasOpen, onSubmit }) => {
   const [password, setPassword] = useState('');
   const [visible, setVisible] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [message, setMessage] = useState(wasOpen ? MESSAGES.expired : null);
+  const [notice, setNotice] = useState(wasOpen ? 'expired' : null);
+  const message = MESSAGES[notice];
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -22,7 +23,7 @@ const PasswordForm = ({ wasOpen, onSubmit }) => {
 
     setSubmitting(true);
     // Cleared so that the same message twice in a row is announced twice.
-    setMessage(null);
+    setNotice(null);
     let outcome;
     try {
       outcome = await onSubmit(password);
@@ -30,8 +31,7 @@ const PasswordForm = ({ wasOpen, onSubmit }) => {
       console.warn('Failed to open the album:', err.message);
       outcome = 'failed';
     }
-    // Nothing to say once the album is open.
-    setMessage(MESSAGES[outcome] ?? null);
+    setNotice(outcome);
     setSubmitting(false);
   };
 
@@ -49,6 +49,8 @@ const PasswordForm = ({ wasOpen, onSubmit }) => {
             autoComplete="current-password"
             autoCapitalize="none"
             spellCheck={false}
+            aria-invalid={notice === 'wrong'}
+            aria-describedby={message && 'password-message'}
             required
             autoFocus
           />
@@ -61,7 +63,9 @@ const PasswordForm = ({ wasOpen, onSubmit }) => {
             {visible ? 'Hide' : 'Show'}
           </button>
         </div>
-        {message && <p className="password-message" role="alert">{message}</p>}
+        {message && (
+          <p id="password-message" className="password-message" role="alert">{message}</p>
+        )}
         {/* Not disabled while it works, which would drop keyboard focus. */}
         <button type="submit" className="password-submit" aria-disabled={submitting}>
           {submitting ? 'Opening…' : 'Open album'}

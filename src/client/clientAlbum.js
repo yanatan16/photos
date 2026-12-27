@@ -17,6 +17,12 @@ export const loadAlbum = async (id, fetchImpl = fetch) => {
   return { status: 'ready', album };
 };
 
+// One limit for every request made through it, counted from now.
+export const fetchWithin = (ms, fetchImpl = fetch) => {
+  const signal = AbortSignal.timeout(ms);
+  return (url, options) => fetchImpl(url, { ...options, signal });
+};
+
 const UNLOCK_OUTCOMES = { 204: 'ok', 403: 'wrong', 429: 'busy' };
 
 export const unlock = async (id, password, fetchImpl = fetch) => {
@@ -49,6 +55,16 @@ export const readyZip = ({ zip }) =>
     ? { url: zip.url, filename: zip.url.split('/').pop(), size: zip.size }
     : null;
 
+export const downloadablePhoto = ({ photos }, url) =>
+  photos.find(photo => photo.url === url && photo.fullSize !== null) ?? null;
+
+// What to download once a recheck has answered. `find` looks in the refreshed
+// album; a failed check says nothing, so the file on the page is still the best guess.
+export const fileAfterRecheck = ({ status, album }, shownFile, find) => {
+  if (status === 'locked') return null;
+  return status === 'ready' ? find(album) : shownFile;
+};
+
 // Finds out whether an open album is still open. `load` is never run twice at
 // once, and `unknown` means that it failed, which is no reason to lock anyone out.
 export const createRecheck = (load) => {
@@ -58,7 +74,12 @@ export const createRecheck = (load) => {
   const now = () => {
     current ??= load()
       .catch(() => ({ status: 'unknown' }))
-      .finally(() => { current = null; });
+      .then(result => {
+        // Locked is final, as the gallery opens again with a new recheck. Images
+        // still loading would otherwise go on asking behind the password form.
+        if (result.status !== 'locked') current = null;
+        return result;
+      });
     return current;
   };
 
