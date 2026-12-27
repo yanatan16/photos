@@ -26,8 +26,9 @@ const SUMMARY = { albums: [{ id: 'fall-2026' }, { id: 'nuvania' }] };
 
 const js = (body = 'js') => ({ body, type: 'text/javascript' });
 const json = (value, status = 200) => ({ status, body: JSON.stringify(value), type: 'application/json' });
+const CLIENT_HEADERS = { 'x-robots-tag': 'noindex', 'referrer-policy': 'no-referrer' };
 const clientPage = (changes) => ({
-  body: CLIENT_PAGE, type: 'text/html', headers: { 'x-robots-tag': 'noindex' }, ...changes,
+  body: CLIENT_PAGE, type: 'text/html', headers: CLIENT_HEADERS, ...changes,
 });
 const cloudFrontError = (code) => ({
   status: 403, body: `<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code></Error>`,
@@ -43,6 +44,7 @@ const healthy = () => ({
   '/albums.json': { body: JSON.stringify(SUMMARY), type: 'application/json' },
   '/fall-2026/.thumbnails/DSCF4036%201.jpg': { body: 'jpeg', type: 'image/jpeg' },
   '/p/smoke-test/album.json': cloudFrontError('MissingKey'),
+  '/p/smoke-test/view/web/a.jpg': cloudFrontError('MissingKey'),
   '/api/unlock': json({ error: 'wrong' }, 403),
 });
 
@@ -113,9 +115,17 @@ const BROKEN = [
   ['client page', 'it has no root element', {
     '/client/smoke-test': clientPage({ body: CLIENT_PAGE.replace('<div id="root"></div>', '') }),
   }],
-  ['client page', 'it has no robots header', { '/client/smoke-test': clientPage({ headers: {} }) }],
+  ['client page', 'it has no robots header', {
+    '/client/smoke-test': clientPage({ headers: { 'referrer-policy': 'no-referrer' } }),
+  }],
   ['client page', 'search engines may list it', {
-    '/client/smoke-test': clientPage({ headers: { 'x-robots-tag': 'nofollow' } }),
+    '/client/smoke-test': clientPage({ headers: { ...CLIENT_HEADERS, 'x-robots-tag': 'nofollow' } }),
+  }],
+  ['client page', 'it has no referrer policy', {
+    '/client/smoke-test': clientPage({ headers: { 'x-robots-tag': 'noindex' } }),
+  }],
+  ['client page', 'it tells other sites its address', {
+    '/client/smoke-test': clientPage({ headers: { ...CLIENT_HEADERS, 'referrer-policy': 'strict-origin-when-cross-origin' } }),
   }],
   ['client page', 'its script is missing', { '/assets/client-abc.js': { status: 403 } }],
   ['photo list', 'it is not 200', { '/data/photos.json': { status: 500, body: JSON.stringify(LIST) } }],
@@ -134,6 +144,12 @@ const BROKEN = [
   }],
   ['private albums', 'it is not 403', { '/p/smoke-test/album.json': { ...cloudFrontError('MissingKey'), status: 500 } }],
   ['private albums', 'the request never completes', { '/p/smoke-test/album.json': new Error('timed out') }],
+  ['private albums', 'a photo opens without a cookie', {
+    '/p/smoke-test/view/web/a.jpg': { body: 'jpeg', type: 'image/jpeg' },
+  }],
+  ['private albums', 'a request for a photo got past CloudFront to S3', {
+    '/p/smoke-test/view/web/a.jpg': cloudFrontError('AccessDenied'),
+  }],
   ['unlock', 'a made-up password is accepted', { '/api/unlock': json({ error: 'wrong' }) }],
   ['unlock', 'the reply is for something else', { '/api/unlock': json({ error: 'other' }, 403) }],
   ['unlock', 'the reply is null', { '/api/unlock': json(null, 403) }],

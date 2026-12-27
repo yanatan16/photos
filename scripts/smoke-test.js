@@ -67,6 +67,7 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
       status: response.status,
       type: response.headers.get('content-type') ?? '',
       robots: response.headers.get('x-robots-tag') ?? '',
+      referrerPolicy: response.headers.get('referrer-policy') ?? '',
       body: await response.text(),
     };
   };
@@ -98,7 +99,9 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
   }));
 
   // Started now so that, if they hang, they do so together and leave time to retry.
-  const privateAlbum = shared(get('/p/smoke-test/album.json'));
+  // The album and its photos, because CloudFront has separate rules for them.
+  const privateAlbumFiles = ['/p/smoke-test/album.json', '/p/smoke-test/view/web/a.jpg']
+    .map(path => shared(get(path)));
   const unlock = shared(get('/api/unlock', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -119,6 +122,7 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
       expectOk(response);
       expect(response.body.includes('<div id="root">'), 'the page has no <div id="root">');
       expect(response.robots.includes('noindex'), 'the page has no x-robots-tag header with noindex');
+      expect(response.referrerPolicy === 'no-referrer', 'the page has no referrer-policy header of no-referrer');
       (await clientScripts).forEach(expectOk);
     }),
     // The admin changes the live site, so none of it belongs on the site. All of
@@ -166,9 +170,10 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
     // S3 refuses a missing file with a 403 too, so the status alone does not show
     // that CloudFront asked for a cookie. Its own error code does.
     await check('private albums', async () => {
-      const { url, status, body } = await privateAlbum;
-      expect(status === 403, `${url.pathname} returned ${status}, not 403`);
-      expect(body.includes('MissingKey'), `${url.pathname} was refused, but not by CloudFront for having no cookie`);
+      for (const { url, status, body } of await Promise.all(privateAlbumFiles)) {
+        expect(status === 403, `${url.pathname} returned ${status}, not 403`);
+        expect(body.includes('MissingKey'), `${url.pathname} was refused, but not by CloudFront for having no cookie`);
+      }
     }),
     await check('unlock', async () => {
       const { url, status, body } = await unlock;

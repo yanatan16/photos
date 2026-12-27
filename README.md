@@ -153,6 +153,10 @@ aws cloudformation list-stack-resources --stack-name PhotosSite \
   --query "StackResourceSummaries[?starts_with(LogicalResourceId, 'ClientAlbumsPrivateBucket') && ResourceType=='AWS::S3::Bucket'].PhysicalResourceId"
 ```
 
+**Once private albums exist, never roll back to a version of this repo without
+them; fix forward instead.** The bucket would be kept, but deploying them again
+would create a new, empty one, and every client link would stop working.
+
 ### The signing key
 
 The cookies are signed with a key that is made once, before the first deploy that

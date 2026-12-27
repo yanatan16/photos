@@ -49,8 +49,7 @@ const ClientGallery = ({ album, reload }) => {
         </div>
         {zipWithdrawn && !zip && (
           <p className="download-message" role="alert">
-            The photos have changed, so the full download is being prepared again.
-            Try again in a few minutes.
+            The full download is not available right now. Reload this page in a few minutes.
           </p>
         )}
       </header>
