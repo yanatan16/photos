@@ -1,5 +1,6 @@
 import { S3Client } from '@aws-sdk/client-s3';
 import { CloudFrontClient } from '@aws-sdk/client-cloudfront';
+import { SSMClient } from '@aws-sdk/client-ssm';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
 
 // Settings come from the environment, which each command fills from .env itself
@@ -95,6 +96,8 @@ export const createS3Client = () => guarded(() => new S3Client({ region: region(
 
 // CloudFront is a global service that is served from us-east-1.
 export const createCloudFrontClient = () => guarded(() => new CloudFrontClient({ region: 'us-east-1' }));
+
+export const createSsmClient = () => guarded(() => new SSMClient({ region: region() }));
 
 export const getBucketName = () => requireEnv('PHOTOS_BUCKET');
 
