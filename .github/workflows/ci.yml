@@ -33,10 +33,12 @@ jobs:
       - name: Check that no admin code is in the built site
         run: |
           # grep fails on a missing folder too, which would pass the check below.
-          if [ ! -f dist/index.html ]; then
-            echo "There is no built site to check: dist/index.html is missing." >&2
-            exit 1
-          fi
+          for page in dist/index.html dist/client.html; do
+            if [ ! -f "$page" ]; then
+              echo "There is no built site to check: $page is missing." >&2
+              exit 1
+            fi
+          done
           if grep -rq photos-admin dist; then
             echo "Admin code reached the public site: dist/ contains the photos-admin marker." >&2
             exit 1

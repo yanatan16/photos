@@ -9,6 +9,10 @@ const DELAY_MS = 3000;
 const REQUEST_TIMEOUT_MS = 5000;
 const TOTAL_TIMEOUT_MS = 50_000;
 
+// No such album, but shaped like a real id: any other is refused before the
+// Lambda looks it up in S3, which is the part worth testing.
+const MADE_UP_ATTEMPT = { id: 'smoke-test-00000000000', password: 'smoke-test' };
+
 // ── checks ────────────────────────────────────────────────────────────────────
 
 // Each check resolves when it passes, optionally with something worth reporting,
@@ -28,18 +32,42 @@ const expect = (condition, reason) => {
   if (!condition) throw new Error(reason);
 };
 
+const parseJson = (text, name) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${name} is not JSON`);
+  }
+};
+
+// The files a built page loads: its script, and the chunks the build split from
+// it, which are named by modulepreload links.
+const scriptPaths = (html, pageName) => {
+  const tags = html.match(/<(?:script|link)\b[^>]*>/g) ?? [];
+  const attribute = (tag, name) => tag.match(new RegExp(`\\s${name}="([^"]+)"`))?.[1];
+
+  const scripts = tags.map(tag => attribute(tag, 'src')).filter(Boolean);
+  expect(scripts.length > 0, `the ${pageName} references no script`);
+  const chunks = tags
+    .filter(tag => attribute(tag, 'rel') === 'modulepreload')
+    .map(tag => attribute(tag, 'href'));
+  return [...scripts, ...chunks];
+};
+
 export const runChecks = async (siteUrl, fetchImpl = fetch) => {
   const site = new URL(siteUrl);
 
   // The body is read whatever the status, so that one bad status does not also
   // fail the checks that only need the content.
-  const get = async (path) => {
+  const get = async (path, options) => {
     const url = new URL(path, site);
-    const response = await fetchImpl(url);
+    const response = await fetchImpl(url, options);
     return {
       url,
       status: response.status,
       type: response.headers.get('content-type') ?? '',
+      robots: response.headers.get('x-robots-tag') ?? '',
+      referrerPolicy: response.headers.get('referrer-policy') ?? '',
       body: await response.text(),
     };
   };
@@ -51,17 +79,33 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
     promise.catch(() => {});
     return promise;
   };
+  const files = new Map();
+  const getFile = (path) => {
+    if (!files.has(path)) files.set(path, shared(get(path)));
+    return files.get(path);
+  };
+  const scriptsOf = (page, pageName) => shared(page.then(({ body }) =>
+    Promise.all(scriptPaths(body, pageName).map(getFile))));
+
   const page = shared(get('/'));
-  const script = shared(page.then(({ body }) => {
-    const src = body.match(/<script[^>]*\ssrc="([^"]+)"/)?.[1];
-    expect(src, 'the home page references no script');
-    return get(src);
-  }));
+  const scripts = scriptsOf(page, 'home page');
+  const clientPage = shared(get('/client/smoke-test'));
+  const clientScripts = scriptsOf(clientPage, 'client page');
   const list = shared(get('/data/photos.json'));
   const albums = shared(list.then(({ body }) => {
     const parsed = JSON.parse(body)?.albums;
     expect(Array.isArray(parsed) && parsed.length > 0, 'the photo list has no albums');
     return parsed;
+  }));
+
+  // Started now so that, if they hang, they do so together and leave time to retry.
+  // The album and its photos, because CloudFront has separate rules for them.
+  const privateAlbumFiles = ['/p/smoke-test/album.json', '/p/smoke-test/view/web/a.jpg']
+    .map(path => shared(get(path)));
+  const unlock = shared(get('/api/unlock', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(MADE_UP_ATTEMPT),
   }));
 
   return [
@@ -71,12 +115,22 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
       expect(response.body.includes('<div id="root">'), 'the page has no <div id="root">');
     }),
     await check('app script', async () => {
-      expectOk(await script);
+      (await scripts).forEach(expectOk);
+    }),
+    await check('client page', async () => {
+      const response = await clientPage;
+      expectOk(response);
+      expect(response.body.includes('<div id="root">'), 'the page has no <div id="root">');
+      expect(response.robots.includes('noindex'), 'the page has no x-robots-tag header with noindex');
+      expect(response.referrerPolicy === 'no-referrer', 'the page has no referrer-policy header of no-referrer');
+      (await clientScripts).forEach(expectOk);
     }),
     // The admin changes the live site, so none of it belongs on the site. All of
     // its requests go through code that carries this marker.
     await check('no admin code', async () => {
-      expect(!(await script).body.includes('photos-admin'), 'the app script contains the admin marker, photos-admin');
+      for (const { url, body } of [...await scripts, ...await clientScripts]) {
+        expect(!body.includes('photos-admin'), `${url.pathname} contains the admin marker, photos-admin`);
+      }
     }),
     await check('photo list', async () => {
       expectOk(await list);
@@ -112,6 +166,21 @@ export const runChecks = async (siteUrl, fetchImpl = fetch) => {
     await check('private files', async () => {
       const { status } = await get('/exif-cache.json');
       expect(status !== 200, '/exif-cache.json is publicly readable');
+    }),
+    // S3 refuses a missing file with a 403 too, so the status alone does not show
+    // that CloudFront asked for a cookie. Its own error code does.
+    await check('private albums', async () => {
+      for (const { url, status, body } of await Promise.all(privateAlbumFiles)) {
+        expect(status === 403, `${url.pathname} returned ${status}, not 403`);
+        expect(body.includes('MissingKey'), `${url.pathname} was refused, but not by CloudFront for having no cookie`);
+      }
+    }),
+    await check('unlock', async () => {
+      const { url, status, body } = await unlock;
+      expect(status !== 503, `${url.pathname} returned 503: the Lambda failed, probably because it cannot tell a missing album from a denied read`);
+      expect(status === 403, `${url.pathname} returned ${status}, not 403`);
+      const error = parseJson(body, `the reply of ${url.pathname}`)?.error;
+      expect(error === 'wrong', `${url.pathname} gave the error "${error}", not "wrong"`);
     }),
   ];
 };
@@ -150,7 +219,8 @@ const main = async () => {
 
   // One deadline for the whole run, so that a site that hangs cannot hold up CI.
   const deadline = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
-  const timedFetch = (url) => fetch(url, {
+  const timedFetch = (url, options) => fetch(url, {
+    ...options,
     signal: AbortSignal.any([deadline, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
   });
 

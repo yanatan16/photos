@@ -2,10 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { ListDistributionsCommand } from '@aws-sdk/client-cloudfront';
+import { GetParameterCommand } from '@aws-sdk/client-ssm';
 import {
   createAccountGuard,
   createS3Client,
   createCloudFrontClient,
+  createSsmClient,
   getBucketName,
   getPublicUrl,
 } from './s3client.js';
@@ -71,7 +73,7 @@ test('guard asks again after a failed lookup', async () => {
 
 // With no expected account the guard refuses before anything leaves the
 // machine. The fake endpoint and keys keep a missing guard from reaching AWS.
-test('both clients run the guard before every command', async () => {
+test('every client runs the guard before every command', async () => {
   delete process.env.AWS_ACCOUNT_ID;
   process.env.AWS_ENDPOINT_URL = 'http://127.0.0.1:1';
   process.env.AWS_ACCESS_KEY_ID = 'fake';
@@ -85,6 +87,22 @@ test('both clients run the guard before every command', async () => {
     createCloudFrontClient().send(new ListDistributionsCommand({})),
     /AWS_ACCOUNT_ID/,
   );
+  await assert.rejects(
+    createSsmClient().send(new GetParameterCommand({ Name: 'name' })),
+    /AWS_ACCOUNT_ID/,
+  );
+});
+
+// The stack is in us-west-2 whatever the setting says, and reads its key there.
+test('the SSM client ignores AWS_REGION', async (t) => {
+  const { AWS_REGION } = process.env;
+  t.after(() => {
+    if (AWS_REGION === undefined) delete process.env.AWS_REGION;
+    else process.env.AWS_REGION = AWS_REGION;
+  });
+  process.env.AWS_REGION = 'eu-west-1';
+
+  assert.equal(await createSsmClient().config.region(), 'us-west-2');
 });
 
 test('getBucketName reads PHOTOS_BUCKET and refuses when unset', () => {

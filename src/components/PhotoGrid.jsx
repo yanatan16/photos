@@ -1,15 +1,17 @@
 import { useSearchParams } from 'react-router-dom';
 import PhotoViewer from './PhotoViewer';
+import { addressByIndex } from '../utils/photoAddress';
 import './PhotoGrid.css';
 
-const PhotoGrid = ({ photos }) => {
+const PhotoGrid = ({
+  photos, photoAddress = addressByIndex, onDownload, preparingDownload, onImageError,
+}) => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const photoParam = searchParams.get('photo');
-  const selectedIndex = photoParam !== null ? parseInt(photoParam, 10) : null;
+  const selectedIndex = photoAddress.read(photos, searchParams.get('photo'));
 
   const openPhoto = (index) => setSearchParams(prev => {
     const next = new URLSearchParams(prev);
-    next.set('photo', index);
+    next.set('photo', photoAddress.write(photos, index));
     return next;
   });
 
@@ -28,7 +30,12 @@ const PhotoGrid = ({ photos }) => {
             className="photo-card"
             onClick={() => openPhoto(index)}
           >
-            <img src={photo.thumbnail} alt={photo.filename} loading="lazy" />
+            <img
+              src={photo.thumbnail}
+              alt={photo.filename}
+              loading="lazy"
+              onError={() => onImageError?.(photo.thumbnail)}
+            />
           </button>
         ))}
       </div>
@@ -38,6 +45,9 @@ const PhotoGrid = ({ photos }) => {
           currentIndex={selectedIndex}
           onClose={closePhoto}
           onNavigate={openPhoto}
+          onDownload={onDownload}
+          preparingDownload={preparingDownload}
+          onImageError={onImageError}
         />
       )}
     </>

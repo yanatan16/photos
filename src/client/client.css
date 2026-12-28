@@ -1,0 +1,110 @@
+.client-message {
+  padding: 4rem 1rem;
+  text-align: center;
+  font-size: 1.5rem;
+  color: #888;
+}
+
+.client-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+}
+
+.gallery-title {
+  overflow-wrap: anywhere;
+}
+
+.download-all {
+  padding: 0.5rem 1rem;
+  background: #1a1a1a;
+  border-radius: 8px;
+  color: #e0e0e0;
+  transition: background 0.2s;
+}
+
+.download-all:hover {
+  background: #2a2a2a;
+}
+
+.password-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.password-form {
+  width: 100%;
+  max-width: 420px;
+  padding: 1.5rem;
+  background: #1a1a1a;
+  border-radius: 12px;
+}
+
+.password-title {
+  margin-bottom: 1rem;
+  font-size: 1.5rem;
+  font-weight: 600;
+  color: #fff;
+}
+
+.password-form label {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 0.9rem;
+  color: #aaa;
+}
+
+.password-field {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.password-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.5rem 0.75rem;
+  background: #0a0a0a;
+  border: 1px solid #666;
+  border-radius: 8px;
+  color: #fff;
+  font-family: inherit;
+  /* Phones zoom in on a focused field with smaller text than this. */
+  font-size: 1rem;
+}
+
+.password-toggle {
+  min-width: 4rem;
+  background: #2a2a2a;
+  border-radius: 8px;
+  color: #e0e0e0;
+  font-size: 0.9rem;
+}
+
+.password-message {
+  margin-top: 0.75rem;
+  color: #ffb4a8;
+}
+
+.password-submit {
+  width: 100%;
+  margin-top: 1rem;
+  padding: 0.625rem 1rem;
+  background: #fff;
+  border-radius: 8px;
+  color: #111;
+  font-size: 1rem;
+}
+
+.password-submit[aria-disabled='true'] {
+  opacity: 0.6;
+}
+
+.download-message {
+  margin-top: 0.75rem;
+  color: #ffb4a8;
+}

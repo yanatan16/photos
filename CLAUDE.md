@@ -9,7 +9,7 @@ npm run dev              # Local dev server (Vite), view-only
 npm run admin            # Admin on 127.0.0.1:5180. Edits the LIVE site (below)
 npm run admin:demo       # The same over made-up photos (port 5181). Safe
 npm test                 # Unit tests (node --test)
-npm test --prefix infra  # CDK tests (jest)
+npm test --prefix infra  # CDK tests (jest) and Lambda tests (node --test)
 npm run upload           # <album> <paths...> — files or folders; skips photos already in S3
 npm run upload:originals # Drain queued full-size originals (run on fast wifi)
 npm run publish          # Rebuild the live album list in S3. No deploy
@@ -18,6 +18,7 @@ npm run favorite         # -- <album> <file>: toggle a favorite, then publish
 npm run set-cover        # -- <album> <file>: then publish
 npm run set-lens         # -- <album> <file> "<lens>": omit the lens to clear it
 npm run s3               # -- ls [prefix] | mv <src> <dest> | rm <key>
+npm run setup:client-key # One-time signing key for private albums. Writes to AWS
 npm run build:photos     # Album list → src/data/photos.json only; the live site is untouched
 npm run build            # Compile React app with Vite → dist/ (same as build:site)
 npm run preview          # Preview the production build locally
@@ -109,19 +110,22 @@ publishes at once; there is no test copy, and agents must not run it.
   passes, add that first, or the test writes to the real file or bucket.
 - Admin code must not reach the public site. Every admin request carries the
   marker `photos-admin` (`admin/src/api.js`); CI greps `dist/` for it and the
-  smoke test reads the live app script.
+  smoke test reads the live scripts of both pages.
 
 ## Architecture
 
 The site is a Vite + React app served from `https://photos.joneisen.me` by one
-CloudFront distribution over two private S3 buckets (`infra/`):
+CloudFront distribution over three private S3 buckets (`infra/`):
 
-- **Site bucket** — build output only: `/` and `/assets/*`.
+- **Site bucket** — build output only: `/`, `/assets/*`, and `client.html` for
+  every `/client/*` address.
 - **Photos bucket** — the photos (`/<album>/...`), the album list
   (`/data/photos.json`) and the blog's summary (`/albums.json`). Its root files,
   such as `exif-cache.json` and `favorites.json`, are deliberately unreachable.
   Top-level names the site uses (`client`, `api`, `p`, `assets`, `data`) are
   refused as album names.
+- **Private bucket** — client albums (below). Its name is not a stack output, as
+  deploy logs are public; `README.md` has the command to look it up.
 
 **The album list.** `scripts/publishList.js` lists the bucket, reads the JSON
 files beside the photos, builds the list with `scripts/albumList.js`, and writes
@@ -139,6 +143,18 @@ showing a loading state and then a retry button on failure. Hash routes:
 - `/album/:albumId` → `PhotoGallery` — photo grid with `PhotoViewer` lightbox overlay
 
 `PhotoViewer` handles keyboard navigation (arrow keys, escape) and is rendered inside `PhotoGallery` when a photo is selected (controlled by index state).
+
+**Private client albums** (`infra/lib/client-albums.ts`, `infra/lambda/`,
+`client.html`, `src/client/`). They cannot be created until the admin supports them.
+- `/client/<id>` — the client page. It says nothing about the album until unlocked
+- `POST /api/unlock` — takes `{ id, password }`; the unlock Lambda sets signed
+  cookies for `/p/<id>/*`. They last 7 days, and a new password does not cut off
+  someone already in. An unknown id and a wrong password get the same reply
+- `/p/<id>/*` — the album's files, refused by CloudFront without the cookie
+- The zip Lambda builds an album's download. Nothing starts it yet
+- The signing key's private half is in SSM. `npm run setup:client-key` makes it
+  once and is safe to re-run; `infra/client-signing-key.pub.pem` must be
+  committed, or CDK (so CI) fails
 
 **Deploying.** A push to `main` runs `.github/workflows/deploy.yml`: CI
 (`ci.yml`, which pull requests run too), then `cdk deploy PhotosSite`, then
@@ -183,6 +199,15 @@ it is identity, not a fetched asset. The site renders `thumbnail` (600px) and
 `web` (2048px), both generated locally at upload time. `uploadPhotos.js` (used by
 `upload` and the admin) queues originals to a gitignored `.pending-originals.json`;
 `upload:originals` or the admin drains it.
+
+The private bucket has two JSON files per album; `<id>` is 22 random characters.
+CloudFront may read only `p/*`, never `access/*`:
+
+- `access/<id>.json`: `{ name, slug, createdAt, password: { salt, hash } }`
+- `p/<id>/album.json`: `{ name, photos, zip }`. Photos are as above, but with site
+  paths, plus `fullSize` and `fullTag`, both null until the original is uploaded.
+  `zip` is null or `{ state, fingerprint, startedAt, url, size }`, with `state`
+  `building`, `ready` or `failed`
 
 ## EXIF
 
